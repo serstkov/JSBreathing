@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy Policy — Justas’ Breathing Interpretation</title>
+<style>
+:root{--bg:#faf7ef;--ink:#252c26;--accent:#97500c;--line:#d9d4c6;--panel:#f1eadb}
+@media(prefers-color-scheme:dark){:root{--bg:#141919;--ink:#f5efdf;--accent:#ffc675;--line:#404641;--panel:#242b28}}
+body{margin:auto;max-width:820px;padding:0 6vw 3.5rem;background:var(--bg);color:var(--ink);font:17px/1.6 system-ui}
+a{color:var(--accent);text-underline-offset:3px}
+header,footer{display:flex;align-items:center;justify-content:space-between;gap:1.5rem;flex-wrap:wrap;font-size:14px;padding:22px 0}
+header{border-bottom:1px solid var(--line)}
+footer{border-top:1px solid var(--line);margin-top:3rem}
+small,header b{color:var(--accent);font:bold 12px system-ui;letter-spacing:.13em;text-transform:uppercase}
+header a{text-decoration:none}
+header a:hover,header a:focus-visible{text-decoration:underline}
+h1{font:normal clamp(34px,5.5vw,56px)/1.06 Georgia,serif;letter-spacing:-.035em;margin:14px 0 8px}
+h2{font:normal 26px/1.2 Georgia,serif;letter-spacing:-.02em;margin:2.2rem 0 .6rem}
+p,li{max-width:66ch}
+ul{padding-left:1.3rem}
+li{margin:.45rem 0}
+.meta{margin-top:0;font-size:14px;opacity:.82}
+.note{background:var(--panel);border-radius:14px;padding:16px 20px;margin:1.5rem 0;font-size:15px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
+</style>
+</head>
+<body>
+<header>
+  <b><a href="../">Justas’ Breathing</a></b>
+  <a href="../">Back to Download Page</a>
+</header>
+
+<main>
+  <section>
+    <small>Privacy Policy</small>
+    <h1>Justas’ Breathing Interpretation</h1>
+    <p class="meta">Published: December 26, 2026</p>
+    <p class="note">
+      Justas’ Breathing Interpretation is an offline-first Android app for guided breathing, cold exposure timing,
+      push-up logging, and personal session history. The developer does not operate a backend server and does not
+      collect, receive, sell, or access your session history, notes, or Google account details.
+    </p>
+  </section>
+
+  <section>
+    <h2>Data stored on your device</h2>
+    <ul>
+      <li><strong>Session history:</strong> Breathing rounds, retention times, cold shower and ice bath durations and temperatures, push-up counts, timestamps, optional notes you enter, and internal sync identifiers are stored locally in the app’s database on your device. Weekly challenge progress is computed locally from this history.</li>
+      <li><strong>App preferences:</strong> Voice, audio, background music, grayscale schedule, and logging defaults are stored locally in app preferences. All voice cues and background music are bundled inside the app; the app does not record audio.</li>
+      <li><strong>Android system backup:</strong> If Android Auto Backup or device-to-device transfer is enabled in your device settings, Android may include your local session history and app preferences in your device backup. Local Google Drive sync keys and sync state files are excluded from Android system backup.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Optional Google Drive sync</h2>
+    <ul>
+      <li>You can use the app fully offline without signing in.</li>
+      <li>If you choose to connect a Google account in <strong>Settings → Google Drive</strong>, the app requests only the <code>drive.appdata</code> scope, which Google classifies as a non-sensitive scope and restricts solely to this app’s hidden application-data folder in your own Google Drive. The app cannot view or modify your other Google Drive files.</li>
+      <li>On your device, the app stores your connected Google account email (and display name, if provided by Google) to display the connected account and manage sync authorization.</li>
+      <li>When sync is enabled, completed session history (including optional notes) and deletion markers are encrypted on your device (AES-256-GCM) and transferred over HTTPS to your Google Drive hidden app-data folder. A recovery key file is stored in that same Google Drive app-data folder so you can restore synced history after signing into the same Google account on another device. App preferences are not synced to Google Drive.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Optional sharing</h2>
+    <p>
+      If you tap Share on a completed weekly challenge, Android opens your system share sheet with a short
+      plain-text achievement summary (no email address, notes, or detailed session logs). Sharing happens only
+      with the app you explicitly choose.
+    </p>
+  </section>
+
+  <section>
+    <h2>Retention and deletion</h2>
+    <ul>
+      <li><strong>Local data:</strong> Remains on your device until you delete individual sessions in History, clear app storage in Android Settings, or uninstall the app.</li>
+      <li><strong>Deleting a synced session:</strong> Removes the session from your device and, when sync is enabled, syncs a deletion marker (containing only sync identifier, revision, and deletion timestamp—no session content or notes) so it is removed on your other synced devices. Previously uploaded encrypted sync batch files are not automatically purged by the app.</li>
+      <li><strong>Disconnecting Google Drive:</strong> Stops sync on that device, removes the saved account details and local sync key cache from the device, and requests revocation of the app’s Google Drive token. Your local history remains on your device, and existing files in your Google Drive app-data folder remain until you delete them.</li>
+      <li><strong>Deleting Google Drive cloud data:</strong> First disconnect Google Drive sync on all of your devices so another synced device does not re-upload history. Then delete the app’s cloud data in <strong>Google Drive → Settings → Manage apps → Justas’ Breathing Interpretation → Delete hidden app data</strong>, and optionally revoke access in your Google Account’s <strong>Third-party apps &amp; services</strong> settings.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Third-party services, telemetry, and website hosting</h2>
+    <ul>
+      <li><strong>No analytics, ads, or crash reporting:</strong> This app currently includes no analytics, advertising, or crash-reporting SDKs. If any telemetry is added in a future release, this policy will be updated before that version is shipped.</li>
+      <li><strong>Google:</strong> Used only if you enable optional Google Drive sync (Google Identity Services and Google Drive API) or Android’s built-in system backup, subject to the <a href="https://policies.google.com/privacy">Google Privacy Policy</a>.</li>
+      <li><strong>GitHub Pages (website and downloads):</strong> This website (<code>https://serstkov.github.io/JSBreathing/</code>) is a static site with no tracking scripts, third-party fonts, or cookies. Download totals rely on GitHub Releases’ built-in counts. GitHub Pages enforces HTTPS and logs visitor IP addresses for security purposes along with standard technical request data under the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub General Privacy Statement</a>.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Contact</h2>
+    <p>
+      For privacy questions or requests, email
+      <a href="mailto:jsbreathing@gmail.com">jsbreathing@gmail.com</a>.
+    </p>
+  </section>
+</main>
+
+<footer>
+  <a href="../">Back to Download Page</a>
+  <span>Justas’ Breathing Interpretation</span>
+</footer>
+</body>
+</html>
