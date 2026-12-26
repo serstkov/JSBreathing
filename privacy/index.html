@@ -35,7 +35,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
   <section>
     <small>Privacy Policy</small>
     <h1>Justas’ Breathing Interpretation</h1>
-    <p class="meta">Published: December 26, 2026</p>
+    <p class="meta">Last updated: December 26, 2026</p>
     <p class="note">
       Justas’ Breathing Interpretation is an offline-first Android app for guided breathing, cold exposure timing,
       push-up logging, and personal session history. The developer does not operate a backend server and does not
@@ -48,7 +48,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
     <ul>
       <li><strong>Session history:</strong> Breathing rounds, retention times, cold shower and ice bath durations and temperatures, push-up counts, timestamps, optional notes you enter, and internal sync identifiers are stored locally in the app’s database on your device. Weekly challenge progress is computed locally from this history.</li>
       <li><strong>App preferences:</strong> Voice, audio, background music, grayscale schedule, and logging defaults are stored locally in app preferences. All voice cues and background music are bundled inside the app; the app does not record audio.</li>
-      <li><strong>Android system backup:</strong> If Android Auto Backup or device-to-device transfer is enabled in your device settings, Android may include your local session history and app preferences in your device backup. Local Google Drive sync keys and sync state files are excluded from Android system backup.</li>
+      <li><strong>Android system backup:</strong> If Android Auto Backup or device-to-device transfer is enabled in your device settings, Android may include your local session history and app preferences in your device backup. Local Google Drive sync keys and sync state files, as well as crash reporting consent preferences, Crashlytics state, and locally buffered crash files, are excluded from Android system backup and device-to-device transfer so fresh installs always start with crash reporting off.</li>
     </ul>
   </section>
 
@@ -59,6 +59,17 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
       <li>If you choose to connect a Google account in <strong>Settings → Google Drive</strong>, the app requests only the <code>drive.appdata</code> scope, which Google classifies as a non-sensitive scope and restricts solely to this app’s hidden application-data folder in your own Google Drive. The app cannot view or modify your other Google Drive files.</li>
       <li>On your device, the app stores your connected Google account email (and display name, if provided by Google) to display the connected account and manage sync authorization.</li>
       <li>When sync is enabled, completed session history (including optional notes) and deletion markers are encrypted on your device (AES-256-GCM) and transferred over HTTPS to your Google Drive hidden app-data folder. A recovery key file is stored in that same Google Drive app-data folder so you can restore synced history after signing into the same Google account on another device. App preferences are not synced to Google Drive.</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Optional crash reporting (Firebase Crashlytics)</h2>
+    <ul>
+      <li><strong>Off by default and independent:</strong> Crash reporting is disabled by default on fresh installs and upgrades and is controlled independently in <strong>Settings → Privacy → Crash reporting</strong>. Turning it on or off does not affect offline use or optional Google Drive sync.</li>
+      <li><strong>Local buffering before consent and fail-closed cleanup:</strong> Automatic crash report uploads remain disabled in the app manifest; the app uses Firebase Crashlytics’ manual opt-in submission APIs and submits reports only when Crash reporting is enabled and the device is online. If a crash occurs while Crash reporting is off, the Firebase Crashlytics SDK may briefly buffer crash data locally on your device. Pre-consent reports are never uploaded without consent and are discarded on app startup. If pre-consent data is being discarded or cleanup cannot be confirmed, Crash reporting fails closed and requires a clean app restart before it can be enabled.</li>
+      <li><strong>Data sent only when enabled:</strong> When you opt in, future crash reports are sent to Firebase Crashlytics (operated by Google) on the next online launch (or once connectivity returns while still opted in) and are limited to crash diagnostics: crash stack traces, app version, device model, Android OS version and basic device state at crash time, and SDK-generated installation identifiers (<strong>Crashlytics Installation UUID</strong> and <strong>Firebase Installation ID</strong>) used to group crashes and count affected installations.</li>
+      <li><strong>What is not collected:</strong> Google Analytics for Firebase is disabled and not included in the app. The app does not send custom Crashlytics logs, custom non-fatal reports, user IDs, Google account details, OAuth tokens, breathing/cold-exposure/push-up session history, personal notes, or religious/scripture preferences.</li>
+      <li><strong>Withdrawal and pending reports:</strong> You can withdraw consent at any time in <strong>Settings → Privacy</strong>. Turning Crash reporting off stops future crash submissions and deletes pending reports that have not yet been handed off to Firebase (including crashes captured while offline, which stay out of the upload queue until connectivity returns). Once a previously consented crash report has already been handed off to Firebase while online, the Firebase Crashlytics SDK does not support cancelling or recalling that in-flight submission.</li>
     </ul>
   </section>
 
@@ -78,14 +89,15 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
       <li><strong>Deleting a synced session:</strong> Removes the session from your device and, when sync is enabled, syncs a deletion marker (containing only sync identifier, revision, and deletion timestamp—no session content or notes) so it is removed on your other synced devices. Previously uploaded encrypted sync batch files are not automatically purged by the app.</li>
       <li><strong>Disconnecting Google Drive:</strong> Stops sync on that device, removes the saved account details and local sync key cache from the device, and requests revocation of the app’s Google Drive token. Your local history remains on your device, and existing files in your Google Drive app-data folder remain until you delete them.</li>
       <li><strong>Deleting Google Drive cloud data:</strong> First disconnect Google Drive sync on all of your devices so another synced device does not re-upload history. Then delete the app’s cloud data in <strong>Google Drive → Settings → Manage apps → Justas’ Breathing Interpretation → Delete hidden app data</strong>, and optionally revoke access in your Google Account’s <strong>Third-party apps &amp; services</strong> settings.</li>
+      <li><strong>Crash reports (if enabled):</strong> Crash stack traces and associated SDK identifiers (Crashlytics Installation UUID and Firebase Installation ID) uploaded to Firebase Crashlytics are retained by Firebase for <strong>90 days</strong> before beginning removal from live and backup systems. Turning Crash reporting off stops future submissions and deletes pending reports not yet handed off to Firebase; for reports already handed off or uploaded, removal from live and backup systems begins after Firebase’s 90-day retention period.</li>
     </ul>
   </section>
 
   <section>
     <h2>Third-party services, telemetry, and website hosting</h2>
     <ul>
-      <li><strong>No analytics, ads, or crash reporting:</strong> This app currently includes no analytics, advertising, or crash-reporting SDKs. If any telemetry is added in a future release, this policy will be updated before that version is shipped.</li>
-      <li><strong>Google:</strong> Used only if you enable optional Google Drive sync (Google Identity Services and Google Drive API) or Android’s built-in system backup, subject to the <a href="https://policies.google.com/privacy">Google Privacy Policy</a>.</li>
+      <li><strong>No analytics or advertising:</strong> This app includes no analytics or advertising SDKs (Google Analytics for Firebase is disabled and excluded). Optional crash reporting uses Firebase Crashlytics only if you explicitly enable it in <strong>Settings → Privacy</strong>.</li>
+      <li><strong>Google and Firebase:</strong> Used only if you enable optional Google Drive sync (Google Identity Services and Google Drive API), optional crash reporting (Firebase Crashlytics), or Android’s built-in system backup, subject to the <a href="https://policies.google.com/privacy">Google Privacy Policy</a> and <a href="https://firebase.google.com/support/privacy">Privacy and Security in Firebase</a>.</li>
       <li><strong>GitHub Pages (website and downloads):</strong> This website (<code>https://serstkov.github.io/JSBreathing/</code>) is a static site with no tracking scripts, third-party fonts, or cookies. Download totals rely on GitHub Releases’ built-in counts. GitHub Pages enforces HTTPS and logs visitor IP addresses for security purposes along with standard technical request data under the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub General Privacy Statement</a>.</li>
     </ul>
   </section>
