@@ -2,7 +2,9 @@ name: Deploy GitHub Pages
 
 on:
   release:
-    types: [published, edited, released]
+    # Publishing a stable release emits both `published` and `released`; keep only
+    # `published` and `edited` so each publication triggers a single Pages deployment.
+    types: [published, edited]
   workflow_dispatch:
     inputs:
       reason:
