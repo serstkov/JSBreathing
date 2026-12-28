@@ -22,6 +22,7 @@ Merging a pull request or pushing a tag alone **never** publishes a release or u
    - In GitHub repository settings (**Settings → Pages → Build and deployment**), switch **Source** from **Deploy from a branch** to **GitHub Actions** when ready to activate automated Pages deployments.
    - Ensure the `github-pages` environment permits deployments from `main` (and release workflows).
 3. **Workflow permissions & separation**:
+   - `.github/workflows/pages.yml` triggers on `release` types `published` and `edited` (omitting `released`, which GitHub emits alongside `published` for non-prerelease releases and would queue a duplicate run) plus manual `workflow_dispatch`.
    - `.github/workflows/pages.yml` keeps top-level `permissions: {}`.
    - The `build` job uses `contents: read` only.
    - Only the `deploy` job holds `pages: write` and `id-token: write`.
