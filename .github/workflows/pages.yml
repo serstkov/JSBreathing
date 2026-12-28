@@ -65,11 +65,11 @@ jobs:
             --expected-tag "$EXPECTED_TAG" \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Locate Android build-tools for APK verification
+      - name: Ensure pinned Android SDK build-tools 36.0.0 are ready
         id: build_tools
         if: steps.fetch.outputs.has_stable_release == 'true'
         env:
-          FALLBACK_BUILD_TOOLS_VERSION: "36.0.0"
+          ANDROID_BUILD_TOOLS_VERSION: "36.0.0"
         run: |
           set -euo pipefail
           if ! command -v java >/dev/null 2>&1; then
@@ -78,41 +78,31 @@ jobs:
           fi
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          BUILD_TOOLS_DIR=""
+          BUILD_TOOLS_DIR="${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
 
-          if [ -d "${SDK_ROOT}/build-tools" ]; then
-            for candidate in $(ls -1 "${SDK_ROOT}/build-tools" | sort -V -r); do
-              dir="${SDK_ROOT}/build-tools/${candidate}"
-              if [ -x "${dir}/aapt2" ] && [ -x "${dir}/apksigner" ]; then
-                BUILD_TOOLS_DIR="$dir"
-                break
-              fi
-            done
-          fi
-
-          if [ -z "$BUILD_TOOLS_DIR" ]; then
+          if [ ! -x "${BUILD_TOOLS_DIR}/aapt2" ] || [ ! -x "${BUILD_TOOLS_DIR}/apksigner" ]; then
             SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
             if [ ! -x "$SDKMANAGER" ]; then
               SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
             fi
             if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-              echo "ERROR: Android build-tools (aapt2/apksigner) and sdkmanager not found under ${SDK_ROOT}." >&2
+              echo "ERROR: Android build-tools ${ANDROID_BUILD_TOOLS_VERSION} (aapt2/apksigner) and sdkmanager not found under ${SDK_ROOT}." >&2
               exit 1
             fi
             set +o pipefail
             yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
             set -o pipefail
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "build-tools;${FALLBACK_BUILD_TOOLS_VERSION}"
-            BUILD_TOOLS_DIR="${SDK_ROOT}/build-tools/${FALLBACK_BUILD_TOOLS_VERSION}"
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "build-tools;${ANDROID_BUILD_TOOLS_VERSION}"
           fi
 
           if [ ! -x "${BUILD_TOOLS_DIR}/aapt2" ] || [ ! -x "${BUILD_TOOLS_DIR}/apksigner" ]; then
-            echo "ERROR: Required tools aapt2 and apksigner not found in ${BUILD_TOOLS_DIR}." >&2
+            echo "ERROR: Required Android SDK build-tools ${ANDROID_BUILD_TOOLS_VERSION} not available under ${BUILD_TOOLS_DIR}." >&2
             exit 1
           fi
 
-          echo "Using Android build-tools at ${BUILD_TOOLS_DIR}"
+          echo "Using pinned Android build-tools at ${BUILD_TOOLS_DIR}"
           echo "build_tools_dir=${BUILD_TOOLS_DIR}" >> "$GITHUB_OUTPUT"
+          echo "build_tools_version=${ANDROID_BUILD_TOOLS_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Render verified static site
         env:
@@ -122,6 +112,7 @@ jobs:
           ASSETS_DIR: ${{ steps.fetch.outputs.assets_dir }}
           CURRENT_RELEASE_JSON: ${{ steps.fetch.outputs.current_release_json }}
           BUILD_TOOLS_DIR: ${{ steps.build_tools.outputs.build_tools_dir }}
+          BUILD_TOOLS_VERSION: ${{ steps.build_tools.outputs.build_tools_version }}
         run: |
           set -euo pipefail
           args=(
@@ -137,7 +128,7 @@ jobs:
             args+=(--current-release-json "$CURRENT_RELEASE_JSON")
           fi
           if [ "$HAS_STABLE_RELEASE" = "true" ] && [ -n "$BUILD_TOOLS_DIR" ]; then
-            args+=(--build-tools-dir "$BUILD_TOOLS_DIR")
+            args+=(--build-tools-dir "$BUILD_TOOLS_DIR" --build-tools-version "$BUILD_TOOLS_VERSION")
           fi
           python3 scripts/render_site.py "${args[@]}"
 

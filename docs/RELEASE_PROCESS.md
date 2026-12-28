@@ -38,8 +38,9 @@ Every published stable GitHub Release (non-draft, non-prerelease) in `serstkov/J
 3. **APK verification** (on the latest stable release):
    - Actual downloaded byte size matches GitHub Release asset metadata.
    - Computed SHA-256 matches `jsbreathing-vX.Y.Z.apk.sha256`.
+   - Android SDK Build Tools are pinned explicitly to `36.0.0` in GitHub Actions (with parser compatibility for both `36.0.0` `Signer #1` and `37.0.0` `V2/V3 Signer:` output formats).
    - `aapt2 dump badging` confirms package `com.serstkov.jsbreathing`, `versionName` equal to `X.Y.Z`, positive numeric `versionCode`, `minSdk` matching `site/app-config.json` (`30`), and non-debuggable.
-   - `apksigner verify --verbose --print-certs` confirms valid v2/v3 signature, exactly one signer, and certificate SHA-256 matching `site/app-config.json`.
+   - `apksigner verify --verbose --print-certs --min-sdk-version 30` confirms valid v2/v3 signature, exactly one signer, and certificate SHA-256 matching `site/app-config.json`.
 4. **Downgrade & immutability protection**:
    - Releases are sorted strictly by semantic version `(major, minor, patch)` descending, never by publish timestamp.
    - Before deploying, the workflow fetches the currently live `https://serstkov.github.io/JSBreathing/release.json` (HTTP `404` is allowed before the first release; non-`404` errors fail closed).

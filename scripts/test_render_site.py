@@ -785,6 +785,313 @@ class RenderSiteTests(unittest.TestCase):
                 apk_inspector=bad_inspector,
             )
 
+    def test_parse_apksigner_output_supports_bt36_and_bt37_and_rejects_untrusted(self) -> None:
+        cert_colon = ":".join(CERT_HEX[i : i + 2].upper() for i in range(0, 64, 2))
+        bt37_real_v2 = "\n".join(
+            [
+                "Verifies",
+                "Verified using v1 scheme (JAR signing): false",
+                "Verified using v2 scheme (APK Signature Scheme v2): true",
+                "Verified using v3 scheme (APK Signature Scheme v3): false",
+                "Verified using v3.1 scheme (APK Signature Scheme v3.1): false",
+                "Verified using v3.2 scheme (APK Signature Scheme v3.2): false",
+                "Verified using v4 scheme (APK Signature Scheme v4): false",
+                "Verified for SourceStamp: false",
+                "Number of signers: 1",
+                "V2 Signer: certificate DN: CN=JSBreathing",
+                f"V2 Signer: certificate SHA-256 digest: {CERT_HEX}",
+                "V2 Signer: certificate SHA-1 digest: cee1293c9107432e6d0f066667de707551d76ff8",
+                "V2 Signer: certificate MD5 digest: c22b9d6c12d107dfd5d077042c048fd2",
+                "V2 Signer: key algorithm: RSA",
+                "V2 Signer: key size (bits): 4096",
+                f"V2 Signer: public key SHA-256 digest: {WRONG_CERT_HEX}",
+                "V2 Signer: public key SHA-1 digest: cc53be6cdbf6bdb5c0d9023444b6aab759314922",
+                "V2 Signer: public key MD5 digest: 654aa1b0d79408a519dca9aa131709b8",
+                f"Source Stamp Signer: certificate SHA-256 digest: {WRONG_CERT_HEX}",
+            ]
+        )
+        bt36_real_v2 = "\n".join(
+            [
+                "Verifies",
+                "Verified using v1 scheme (JAR signing): false",
+                "Verified using v2 scheme (APK Signature Scheme v2): true",
+                "Verified using v3 scheme (APK Signature Scheme v3): false",
+                "Verified using v3.1 scheme (APK Signature Scheme v3.1): false",
+                "Verified using v4 scheme (APK Signature Scheme v4): false",
+                "Verified for SourceStamp: false",
+                "Number of signers: 1",
+                "Signer #1 certificate DN: CN=JSBreathing",
+                f"Signer #1 certificate SHA-256 digest: {CERT_HEX}",
+                f"Signer #1 public key SHA-256 digest: {WRONG_CERT_HEX}",
+                f"Source Stamp Signer certificate SHA-256 digest: {WRONG_CERT_HEX}",
+                f"SourceStamp certificate SHA-256 digest: {WRONG_CERT_HEX}",
+            ]
+        )
+        bt37_v30 = "\n".join(
+            [
+                "Verifies",
+                "Verified using v2 scheme (APK Signature Scheme v2): true",
+                "Verified using v3 scheme (APK Signature Scheme v3): true",
+                "Number of signers: 1",
+                "V3.0 Signer: certificate DN: CN=JSBreathing",
+                f"V3.0 Signer: certificate SHA-256 digest: {CERT_HEX}",
+                f"V3.0 Signer: public key SHA-256 digest: {WRONG_CERT_HEX}",
+            ]
+        )
+        bt37_v31_scoped = "\n".join(
+            [
+                "Verifies",
+                "Verified using v2 scheme (APK Signature Scheme v2): false",
+                "Verified using v3.1 scheme (APK Signature Scheme v3.1): true",
+                "Number of signers: 1",
+                (
+                    "V3.1 Signer (minSdkVersion=33 (dev release=true), maxSdkVersion=2147483647): "
+                    f"certificate SHA-256 digest: {cert_colon}"
+                ),
+            ]
+        )
+        bt36_scoped = "\n".join(
+            [
+                "Verifies",
+                "Verified using v3.2 scheme (APK Signature Scheme v3.2): true",
+                "Number of signers: 1",
+                f"  Signer #1 (minSdk=30, maxSdk=36) certificate SHA-256 digest: {cert_colon}",
+            ]
+        )
+
+        for label, stdout in (
+            ("build-tools 37.0.0 V2 Signer", bt37_real_v2),
+            ("build-tools 36.0.0 Signer #1", bt36_real_v2),
+            ("build-tools 37.0.0 V3.0 Signer", bt37_v30),
+            ("build-tools 37.0.0 V3.1 scoped with dev release", bt37_v31_scoped),
+            ("build-tools 36.0.0 indexed SDK-scoped", bt36_scoped),
+        ):
+            with self.subTest(label=label):
+                sig = render_site.parse_apksigner_output(stdout)
+                self.assertTrue(sig.verified)
+                self.assertTrue(sig.v2_verified or sig.v3_verified)
+                self.assertEqual(sig.signer_sha256_digests, (CERT_HEX,))
+
+        # V1-only in 37.0.0 format still fails v2/v3 validation in validate_apk_inspection.
+        bt37_v1_only = "\n".join(
+            [
+                "Verifies",
+                "Verified using v1 scheme (JAR signing): true",
+                "Verified using v2 scheme (APK Signature Scheme v2): false",
+                "Verified using v3 scheme (APK Signature Scheme v3): false",
+                "Number of signers: 1",
+                f"V1 Signer: certificate SHA-256 digest: {CERT_HEX}",
+            ]
+        )
+        v1_sig = render_site.parse_apksigner_output(bt37_v1_only)
+        self.assertFalse(v1_sig.v2_verified)
+        self.assertFalse(v1_sig.v3_verified)
+        config = render_site.load_app_config(self.config_path)
+        with self.assertRaisesRegex(render_site.RenderError, "Scheme v2 or v3"):
+            render_site.validate_apk_inspection(
+                render_site.ApkInspectionResult(
+                    badging=make_inspection().badging,
+                    signature=v1_sig,
+                ),
+                config=config,
+                version_tag="v1.0.0",
+            )
+
+        # Public key digest and Source Stamp Signer digest MUST NOT satisfy signer cert check.
+        public_key_and_stamp_only = "\n".join(
+            [
+                "Verifies",
+                "Verified using v2 scheme (APK Signature Scheme v2): true",
+                "Number of signers: 1",
+                "V2 Signer: certificate DN: CN=RedactedDNValue",
+                f"V2 Signer: public key SHA-256 digest: {CERT_HEX}",
+                f"Source Stamp Signer: certificate SHA-256 digest: {CERT_HEX}",
+                f"SourceStamp certificate SHA-256 digest: {CERT_HEX}",
+            ]
+        )
+        with self.assertRaises(render_site.RenderError) as ctx:
+            render_site.parse_apksigner_output(public_key_and_stamp_only)
+        err_msg = str(ctx.exception)
+        self.assertIn("count=1, parsed=0", err_msg)
+        self.assertIn("Sanitized apksigner output:", err_msg)
+        self.assertIn("V2 Signer: public key SHA-256 digest: <hex len=64", err_msg)
+        self.assertNotIn("RedactedDNValue", err_msg)
+        self.assertNotIn(CERT_HEX, err_msg)
+
+        # Multiple signers in 37.0.0 format must fail closed.
+        multi_signer_bt37 = "\n".join(
+            [
+                "Verifies",
+                "Verified using v2 scheme (APK Signature Scheme v2): true",
+                "Number of signers: 2",
+                f"V2 Signer #1: certificate SHA-256 digest: {CERT_HEX}",
+                f"V2 Signer #2: certificate SHA-256 digest: {WRONG_CERT_HEX}",
+            ]
+        )
+        with self.assertRaisesRegex(render_site.RenderError, "count=2, parsed=2"):
+            render_site.parse_apksigner_output(multi_signer_bt37)
+
+        # Rotated multi-block output (count=1 but 2 signer digests) must fail closed.
+        rotated_multi_bt37 = "\n".join(
+            [
+                "Verifies",
+                "Verified using v3.1 scheme (APK Signature Scheme v3.1): true",
+                "Number of signers: 1",
+                f"V3.1 Signer (minSdkVersion=33, maxSdkVersion=2147483647): certificate SHA-256 digest: {CERT_HEX}",
+                f"V3.0 Signer (minSdkVersion=28, maxSdkVersion=32): certificate SHA-256 digest: {WRONG_CERT_HEX}",
+            ]
+        )
+        with self.assertRaisesRegex(render_site.RenderError, "count=1, parsed=2"):
+            render_site.parse_apksigner_output(rotated_multi_bt37)
+
+        # Missing, duplicate, or malformed Number of signers declarations fail closed.
+        for label, bad_stdout in (
+            (
+                "missing count",
+                f"Verifies\nVerified using v2 scheme (APK Signature Scheme v2): true\nV2 Signer: certificate SHA-256 digest: {CERT_HEX}\n",
+            ),
+            (
+                "duplicate count",
+                f"Verifies\nNumber of signers: 1\nNumber of signers: 1\nV2 Signer: certificate SHA-256 digest: {CERT_HEX}\n",
+            ),
+            (
+                "malformed count",
+                f"Verifies\nNumber of signers: one\nV2 Signer: certificate SHA-256 digest: {CERT_HEX}\n",
+            ),
+        ):
+            with self.subTest(bad_count=label):
+                with self.assertRaises(render_site.RenderError):
+                    render_site.parse_apksigner_output(bad_stdout)
+
+    def test_find_android_build_tools_pinning_and_preference(self) -> None:
+        sdk_root = self.tmp_dir / "sdk"
+        bt36 = sdk_root / "build-tools" / "36.0.0"
+        bt37 = sdk_root / "build-tools" / "37.0.0"
+        for d in (bt36, bt37):
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "aapt2").write_text("", encoding="utf-8")
+            (d / "apksigner").write_text("", encoding="utf-8")
+
+        # Default discovery prefers pinned 36.0.0 over newer 37.0.0.
+        self.assertEqual(
+            render_site.find_android_build_tools(sdk_roots=[str(sdk_root)]),
+            bt36,
+        )
+
+        # Explicit required_version selects exact matching version.
+        self.assertEqual(
+            render_site.find_android_build_tools(
+                required_version="37.0.0", sdk_roots=[str(sdk_root)]
+            ),
+            bt37,
+        )
+
+        # Mismatched explicit_dir vs required_version fails closed.
+        with self.assertRaisesRegex(render_site.RenderError, "does not match required version"):
+            render_site.find_android_build_tools(
+                explicit_dir=bt37, required_version="36.0.0"
+            )
+
+        # Missing required_version fails closed even when another version exists.
+        with self.assertRaisesRegex(render_site.RenderError, "35.0.0"):
+            render_site.find_android_build_tools(
+                required_version="35.0.0", sdk_roots=[str(sdk_root)]
+            )
+
+        # Invalid required_version fails closed.
+        for bad_ver in ("", "  ", "../36.0.0", "36.0.0/sub"):
+            with self.subTest(bad_ver=bad_ver):
+                with self.assertRaisesRegex(render_site.RenderError, "Invalid Android SDK build-tools version"):
+                    render_site.find_android_build_tools(
+                        required_version=bad_ver, sdk_roots=[str(sdk_root)]
+                    )
+
+    def test_cli_end_to_end_with_bt37_format_and_pinned_version(self) -> None:
+        bt_dir = self.tmp_dir / "sdk" / "build-tools" / "37.0.0"
+        bt_dir.mkdir(parents=True, exist_ok=True)
+        args_log = self.tmp_dir / "apksigner_args.txt"
+
+        aapt2_stub = bt_dir / "aapt2"
+        aapt2_stub.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"version\" ]; then\n"
+            "  echo \"Android Asset Packaging Tool (aapt) 2.21\" >&2\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo \"package: name='com.serstkov.jsbreathing' versionCode='1' versionName='1.0.0'\"\n"
+            "echo \"minSdkVersion:'30'\"\n",
+            encoding="utf-8",
+        )
+        apksigner_stub = bt_dir / "apksigner"
+        apksigner_stub.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"version\" ]; then\n"
+            "  echo \"WARNING: Java native access warning\" >&2\n"
+            "  echo \"0.9\"\n"
+            "  exit 0\n"
+            "fi\n"
+            f"printf '%s\\n' \"$@\" > \"{args_log}\"\n"
+            "echo \"Verifies\"\n"
+            "echo \"Verified using v1 scheme (JAR signing): false\"\n"
+            "echo \"Verified using v2 scheme (APK Signature Scheme v2): true\"\n"
+            "echo \"Verified using v3 scheme (APK Signature Scheme v3): false\"\n"
+            "echo \"Verified using v3.1 scheme (APK Signature Scheme v3.1): false\"\n"
+            "echo \"Verified using v3.2 scheme (APK Signature Scheme v3.2): false\"\n"
+            "echo \"Verified using v4 scheme (APK Signature Scheme v4): false\"\n"
+            "echo \"Verified for SourceStamp: false\"\n"
+            "echo \"Number of signers: 1\"\n"
+            "echo \"V2 Signer: certificate DN: CN=JSBreathing\"\n"
+            f"echo \"V2 Signer: certificate SHA-256 digest: {CERT_HEX}\"\n"
+            f"echo \"V2 Signer: public key SHA-256 digest: {WRONG_CERT_HEX}\"\n",
+            encoding="utf-8",
+        )
+        for tool in (aapt2_stub, apksigner_stub):
+            tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+
+        apk_bytes = b"bt37-signed-apk-bytes"
+        entry, digest = build_release_fixture("v1.0.0", apk_bytes=apk_bytes)
+        self._write_release_assets("v1.0.0", apk_bytes)
+        releases_path = self._write_releases_json([entry])
+
+        exit_code = render_site.main(
+            [
+                "--config",
+                str(self.config_path),
+                "--template",
+                str(self.template_path),
+                "--styles",
+                str(self.styles_path),
+                "--privacy-dir",
+                str(self.privacy_dir),
+                "--releases-json",
+                str(releases_path),
+                "--assets-dir",
+                str(self.assets_dir),
+                "--build-tools-dir",
+                str(bt_dir),
+                "--build-tools-version",
+                "37.0.0",
+                "--output-dir",
+                str(self.output_dir),
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        recorded_args = args_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--min-sdk-version", recorded_args)
+        idx = recorded_args.index("--min-sdk-version")
+        self.assertEqual(recorded_args[idx + 1], "30")
+
+        written = json.loads((self.output_dir / "release.json").read_text(encoding="utf-8"))
+        self.assertEqual(written["version"], "v1.0.0")
+        self.assertEqual(written["versionCode"], 1)
+        self.assertEqual(written["sha256"], digest)
+
+    def test_pages_workflow_pins_build_tools_36_0_0(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+        self.assertIn('ANDROID_BUILD_TOOLS_VERSION: "36.0.0"', workflow)
+        self.assertIn("--build-tools-version", workflow)
+        self.assertNotIn("sort -V -r", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()
