@@ -1,0 +1,9 @@
+# Generated GitHub Pages site output
+/site/dist/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local OS/editor metadata
+.DS_Store

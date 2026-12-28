@@ -1,0 +1,198 @@
+name: Deploy GitHub Pages
+
+on:
+  release:
+    types: [published, edited, released]
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Optional note for manual redeploy (verifies existing published assets without building)"
+        required: false
+        default: "manual-redeploy"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Verify published release assets and render site
+    if: >-
+      github.repository == 'serstkov/JSBreathing' &&
+      (
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run site renderer tests
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q scripts
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      - name: Fetch published releases and stage assets
+        id: fetch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/pages-release-inputs"
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR"
+
+          python3 scripts/fetch_releases.py \
+            --config site/app-config.json \
+            --work-dir "$WORK_DIR" \
+            --expected-tag "$EXPECTED_TAG" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Locate Android build-tools for APK verification
+        id: build_tools
+        if: steps.fetch.outputs.has_stable_release == 'true'
+        env:
+          FALLBACK_BUILD_TOOLS_VERSION: "36.0.0"
+        run: |
+          set -euo pipefail
+          if ! command -v java >/dev/null 2>&1; then
+            echo "ERROR: Java runtime is required by apksigner." >&2
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR=""
+
+          if [ -d "${SDK_ROOT}/build-tools" ]; then
+            for candidate in $(ls -1 "${SDK_ROOT}/build-tools" | sort -V -r); do
+              dir="${SDK_ROOT}/build-tools/${candidate}"
+              if [ -x "${dir}/aapt2" ] && [ -x "${dir}/apksigner" ]; then
+                BUILD_TOOLS_DIR="$dir"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$BUILD_TOOLS_DIR" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$SDKMANAGER" ]; then
+              SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+            fi
+            if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+              echo "ERROR: Android build-tools (aapt2/apksigner) and sdkmanager not found under ${SDK_ROOT}." >&2
+              exit 1
+            fi
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            set -o pipefail
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "build-tools;${FALLBACK_BUILD_TOOLS_VERSION}"
+            BUILD_TOOLS_DIR="${SDK_ROOT}/build-tools/${FALLBACK_BUILD_TOOLS_VERSION}"
+          fi
+
+          if [ ! -x "${BUILD_TOOLS_DIR}/aapt2" ] || [ ! -x "${BUILD_TOOLS_DIR}/apksigner" ]; then
+            echo "ERROR: Required tools aapt2 and apksigner not found in ${BUILD_TOOLS_DIR}." >&2
+            exit 1
+          fi
+
+          echo "Using Android build-tools at ${BUILD_TOOLS_DIR}"
+          echo "build_tools_dir=${BUILD_TOOLS_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Render verified static site
+        env:
+          HAS_STABLE_RELEASE: ${{ steps.fetch.outputs.has_stable_release }}
+          HAS_LIVE_RELEASE: ${{ steps.fetch.outputs.has_live_release }}
+          RELEASES_JSON: ${{ steps.fetch.outputs.releases_json }}
+          ASSETS_DIR: ${{ steps.fetch.outputs.assets_dir }}
+          CURRENT_RELEASE_JSON: ${{ steps.fetch.outputs.current_release_json }}
+          BUILD_TOOLS_DIR: ${{ steps.build_tools.outputs.build_tools_dir }}
+        run: |
+          set -euo pipefail
+          args=(
+            --config site/app-config.json
+            --template site/index.template.html
+            --styles site/styles.css
+            --privacy-dir privacy
+            --releases-json "$RELEASES_JSON"
+            --assets-dir "$ASSETS_DIR"
+            --output-dir site/dist
+          )
+          if [ "$HAS_LIVE_RELEASE" = "true" ] && [ -n "$CURRENT_RELEASE_JSON" ]; then
+            args+=(--current-release-json "$CURRENT_RELEASE_JSON")
+          fi
+          if [ "$HAS_STABLE_RELEASE" = "true" ] && [ -n "$BUILD_TOOLS_DIR" ]; then
+            args+=(--build-tools-dir "$BUILD_TOOLS_DIR")
+          fi
+          python3 scripts/render_site.py "${args[@]}"
+
+      - name: Verify staged site outputs
+        env:
+          HAS_STABLE_RELEASE: ${{ steps.fetch.outputs.has_stable_release }}
+        run: |
+          set -euo pipefail
+          test -f site/dist/index.html
+          test -f site/dist/styles.css
+          test -f site/dist/.nojekyll
+          test -f site/dist/privacy/index.html
+          cmp -s privacy/index.html site/dist/privacy/index.html
+
+          if [ "$HAS_STABLE_RELEASE" = "true" ]; then
+            test -f site/dist/release.json
+            python3 -c '
+          import json
+          from pathlib import Path
+          data = json.loads(Path("site/dist/release.json").read_text(encoding="utf-8"))
+          required = ["versionCode", "version", "releaseDate", "releaseNotes", "apkUrl", "apkSizeBytes", "sha256", "releaseUrl"]
+          missing = [k for k in required if k not in data]
+          assert not missing, f"Missing keys in release.json: {missing}"
+          assert isinstance(data["versionCode"], int) and not isinstance(data["versionCode"], bool) and data["versionCode"] > 0
+          assert isinstance(data["apkSizeBytes"], int) and not isinstance(data["apkSizeBytes"], bool) and data["apkSizeBytes"] > 0
+          version = data["version"]
+          version_code = data["versionCode"]
+          print(f"Verified release.json for {version} (versionCode={version_code})")
+          '
+          else
+            if [ -e site/dist/release.json ]; then
+              echo "ERROR: site/dist/release.json must not exist when no stable release is published." >&2
+              exit 1
+            fi
+            echo "Verified pre-release site output (downloads disabled, no release.json)."
+          fi
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site/dist
+
+  deploy:
+    name: Deploy site to GitHub Pages
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

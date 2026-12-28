@@ -1,0 +1,530 @@
+:root {
+  --bg: #faf7ef;
+  --ink: #252c26;
+  --muted: #525b53;
+  --accent: #97500c;
+  --accent-strong: #7d4109;
+  --accent-ink: #faf7ef;
+  --line: #d9d4c6;
+  --panel: #f1eadb;
+  --code-bg: #e8dec9;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141919;
+    --ink: #f5efdf;
+    --muted: #c2beaf;
+    --accent: #ffc675;
+    --accent-strong: #ffd79a;
+    --accent-ink: #141919;
+    --line: #404641;
+    --panel: #242b28;
+    --code-bg: #1c2220;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: auto;
+  max-width: 1080px;
+  padding: 0 6vw 3.5rem;
+  background: var(--bg);
+  color: var(--ink);
+  font: 17px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
+a:focus-visible,
+button:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+header,
+footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.5rem;
+  flex-wrap: wrap;
+  font-size: 14px;
+  padding: 22px 0;
+}
+
+header {
+  border-bottom: 1px solid var(--line);
+}
+
+footer {
+  border-top: 1px solid var(--line);
+  align-items: flex-start;
+  margin-top: 1rem;
+}
+
+small,
+header b {
+  color: var(--accent);
+  font: bold 12px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+}
+
+.header-meta {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+}
+
+h1,
+h2,
+h3 {
+  font-family: Georgia, "Times New Roman", serif;
+  font-weight: normal;
+  letter-spacing: -0.035em;
+}
+
+h1 {
+  font-size: clamp(38px, 6vw, 78px);
+  line-height: 1.02;
+  letter-spacing: -0.045em;
+  margin: 20px 0;
+}
+
+h2 {
+  font-size: clamp(26px, 3vw, 34px);
+  line-height: 1.15;
+  margin: 14px 0 14px;
+}
+
+h3 {
+  font-size: 22px;
+  line-height: 1.25;
+  margin: 16px 0 8px;
+}
+
+p {
+  max-width: 56ch;
+}
+
+.hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2.5rem;
+  padding: 7vh 0;
+}
+
+.hero-copy {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hero-copy > p {
+  max-width: 44ch;
+}
+
+.hero-art {
+  width: 39%;
+  max-width: 400px;
+  flex: none;
+  height: auto;
+}
+
+.release-card {
+  background: var(--panel);
+  border-radius: 18px;
+  padding: 22px 26px;
+  margin-top: 32px;
+  font-size: 15px;
+  max-width: 560px;
+}
+
+.release-card strong {
+  display: block;
+  font-size: 18px;
+  margin-bottom: 4px;
+}
+
+.release-card--pending p {
+  margin: 0;
+}
+
+.download-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+  margin-bottom: 18px;
+}
+
+.btn-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 13px 22px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  font-size: 16px;
+  text-decoration: none;
+  transition: background-color 0.15s ease;
+}
+
+.btn-download:hover {
+  background: var(--accent-strong);
+}
+
+.release-secondary-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  font-size: 14px;
+}
+
+.apk-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+  margin: 0 0 18px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.apk-meta div {
+  min-width: 0;
+}
+
+.apk-meta dt {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.apk-meta dd {
+  margin: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.checksum-block {
+  margin-top: 12px;
+}
+
+.checksum-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.checksum-label {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.copy-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.copy-btn {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font: 600 13px/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  padding: 8px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.copy-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.copy-status {
+  font-size: 13px;
+  color: var(--accent);
+  min-height: 1em;
+}
+
+.sha256-code,
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+}
+
+.sha256-code {
+  display: block;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--code-bg);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: all;
+  line-height: 1.45;
+}
+
+.verify-details {
+  margin-top: 14px;
+  font-size: 14px;
+  max-width: none;
+}
+
+.verify-details p {
+  margin: 8px 0;
+  max-width: none;
+}
+
+main > section + section {
+  border-top: 1px solid var(--line);
+  padding: 48px 0;
+}
+
+.features {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 2rem;
+  align-items: start;
+}
+
+.features article h2 {
+  font-size: 30px;
+  margin: 16px 0 12px;
+}
+
+.features article p {
+  max-width: 38ch;
+  margin: 0;
+}
+
+.section-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.section-meta {
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.release-notes-body {
+  max-width: 66ch;
+}
+
+.release-notes-body h3,
+.release-notes-body h4 {
+  font-family: Georgia, "Times New Roman", serif;
+  font-weight: normal;
+  font-size: 20px;
+  margin: 20px 0 8px;
+}
+
+.release-notes-body ul {
+  padding-left: 1.3rem;
+  margin: 8px 0 14px;
+}
+
+.release-notes-body li {
+  margin: 0.35rem 0;
+}
+
+.release-notes-body p {
+  margin: 0 0 12px;
+  max-width: 66ch;
+}
+
+.install-steps {
+  padding-left: 1.35rem;
+  max-width: 66ch;
+  margin: 14px 0 20px;
+}
+
+.install-steps li {
+  margin: 0.6rem 0;
+}
+
+.install-verify {
+  background: var(--panel);
+  border-radius: 14px;
+  padding: 16px 20px;
+  max-width: 68ch;
+  font-size: 15px;
+}
+
+.install-verify summary {
+  font-weight: 600;
+}
+
+.install-verify pre {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--code-bg);
+  overflow-x: auto;
+  font-size: 13px;
+}
+
+.history-list {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+  display: grid;
+  gap: 16px;
+}
+
+.history-item {
+  background: var(--panel);
+  border-radius: 16px;
+  padding: 18px 22px;
+}
+
+.history-item-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+  flex-wrap: wrap;
+}
+
+.history-version {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.history-version strong {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 22px;
+  font-weight: normal;
+}
+
+.badge-latest {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.history-meta {
+  font-size: 14px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1rem;
+}
+
+.history-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  margin-top: 10px;
+  font-size: 14px;
+}
+
+.history-notes {
+  margin-top: 12px;
+  font-size: 15px;
+  max-width: none;
+}
+
+.history-notes summary {
+  font-weight: 500;
+}
+
+.history-empty {
+  color: var(--muted);
+  margin: 8px 0 0;
+}
+
+footer nav {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+}
+
+summary {
+  cursor: pointer;
+}
+
+details {
+  max-width: 52ch;
+}
+
+@media (max-width: 760px) {
+  header {
+    gap: 10px;
+  }
+
+  .hero {
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 0;
+    align-items: flex-start;
+    padding: 24px 0;
+  }
+
+  .hero-art {
+    width: 165px;
+    margin: auto;
+  }
+
+  h1 {
+    font-size: 11vw;
+  }
+
+  main > section + section {
+    padding: 28px 0;
+  }
+
+  .apk-meta {
+    grid-template-columns: 1fr;
+  }
+
+  .release-card {
+    padding: 18px 20px;
+  }
+
+  footer {
+    display: block;
+  }
+
+  footer details {
+    margin-bottom: 20px;
+  }
+}

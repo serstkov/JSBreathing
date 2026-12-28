@@ -1,0 +1,44 @@
+name: Validate Site Scripts
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Python site renderer tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compile and run unit tests
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q scripts
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Smoke-test pre-release site render
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/site-dist-smoke"
+          python3 scripts/render_site.py --output-dir "$OUT_DIR"
+          test -f "${OUT_DIR}/index.html"
+          test -f "${OUT_DIR}/styles.css"
+          test -f "${OUT_DIR}/.nojekyll"
+          test -f "${OUT_DIR}/privacy/index.html"
+          cmp -s privacy/index.html "${OUT_DIR}/privacy/index.html"
+          test ! -e "${OUT_DIR}/release.json"
