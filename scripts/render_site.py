@@ -35,12 +35,17 @@ PACKAGE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 TEMPLATE_TOKEN_RE = re.compile(r"\{\{([^{}]*)\}\}")
 CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  ([^\r\n/\\]+)$")
 
+PINNED_BUILD_TOOLS_VERSION = "36.0.0"
+
 AAPT2_PACKAGE_LINE_RE = re.compile(r"^package:\s+(.+)$", re.MULTILINE)
 AAPT2_MIN_SDK_RE = re.compile(r"^(?:minSdkVersion|sdkVersion):'(\d+)'\s*$", re.MULTILINE)
 APKSIGNER_SIGNER_COUNT_PREFIX_RE = re.compile(r"^Number of signers\b", re.IGNORECASE)
 APKSIGNER_SIGNER_COUNT_EXACT_RE = re.compile(r"^Number of signers:\s*(0|[1-9][0-9]*)$")
 APKSIGNER_SHA256_RE = re.compile(
-    r"^\s*Signer(?:\s+#\d+)?(?:\s+\([^)\r\n]+\))?\s+certificate\s+SHA-?256\s+digest:\s*([0-9a-fA-F: ]+)\s*$",
+    r"^\s*(?:V\d+(?:\.\d+)?\s+)?Signer"
+    r"(?:\s+#\d+)?"
+    r"(?:\s+\((?:[^()\r\n]|\([^()\r\n]*\))+\))?"
+    r":?\s+certificate\s+SHA-?256\s+digest:\s*([0-9a-fA-F: ]+)\s*$",
     re.MULTILINE,
 )
 
@@ -586,6 +591,77 @@ def parse_aapt2_badging(output: str) -> ApkBadgingInfo:
     )
 
 
+def sanitize_apksigner_output(output: str, max_lines: int = 30) -> str:
+    """Return a credential-safe structural summary of apksigner output for diagnostics."""
+    safe_lines: list[str] = []
+    non_empty = [line.strip() for line in output.splitlines() if line.strip()]
+    for line in non_empty[:max_lines]:
+        if ":" not in line:
+            safe_lines.append(f"  {line[:80]}")
+            continue
+        if ": " in line:
+            label, raw_value = line.rsplit(": ", 1)
+        else:
+            label, raw_value = line.split(":", 1)
+        label_clean = label.strip()[:100]
+        value_clean = raw_value.strip()
+        if (
+            label_clean.startswith("Verified ")
+            or (label_clean == "Number of signers" and re.fullmatch(r"\d+", value_clean))
+            or label_clean.endswith("key algorithm")
+            or label_clean.endswith("key size (bits)")
+        ):
+            safe_lines.append(f"  {label_clean}: {value_clean[:40]}")
+        elif "digest" in label_clean.lower():
+            compact_hex = re.sub(r"[:\s]", "", value_clean)
+            if compact_hex and re.fullmatch(r"[0-9a-fA-F]+", compact_hex):
+                safe_lines.append(
+                    f"  {label_clean}: <hex len={len(compact_hex)}, raw_len={len(value_clean)}>"
+                )
+            else:
+                safe_lines.append(f"  {label_clean}: <non-hex len={len(value_clean)}>")
+        else:
+            safe_lines.append(f"  {label_clean}: <redacted len={len(value_clean)}>")
+    if len(non_empty) > max_lines:
+        safe_lines.append(f"  ... ({len(non_empty) - max_lines} more lines omitted)")
+    if not safe_lines:
+        return "  <empty output>"
+    return "\n".join(safe_lines)
+
+
+def get_tool_version(binary_path: Path) -> str:
+    """Safely query `<tool> version` and return a single-line summary."""
+    try:
+        proc = subprocess.run(
+            [str(binary_path), "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return f"<exec error: {exc.__class__.__name__}>"
+    if proc.returncode != 0:
+        return f"<exit {proc.returncode}>"
+    first_line = next(
+        (
+            line.strip()
+            for line in proc.stdout.splitlines()
+            if line.strip() and not line.strip().startswith("WARNING:")
+        ),
+        "",
+    )
+    if not first_line:
+        first_line = next(
+            (
+                line.strip()
+                for line in proc.stderr.splitlines()
+                if line.strip() and not line.strip().startswith("WARNING:")
+            ),
+            "",
+        )
+    return first_line[:120] if first_line else "<unknown>"
+
+
 def parse_apksigner_output(output: str) -> ApkSignatureInfo:
     """Parse `apksigner verify --verbose --print-certs` output."""
     lines = [line.strip() for line in output.splitlines()]
@@ -609,11 +685,15 @@ def parse_apksigner_output(output: str) -> ApkSignatureInfo:
     ]
     if len(signer_count_lines) != 1:
         raise RenderError(
-            "apksigner output must contain exactly one 'Number of signers: 1' declaration."
+            "apksigner output must contain exactly one 'Number of signers: 1' declaration.\n"
+            f"Sanitized apksigner output:\n{sanitize_apksigner_output(output)}"
         )
     count_match = APKSIGNER_SIGNER_COUNT_EXACT_RE.fullmatch(signer_count_lines[0])
     if not count_match:
-        raise RenderError("apksigner output has malformed 'Number of signers' declaration.")
+        raise RenderError(
+            "apksigner output has malformed 'Number of signers' declaration.\n"
+            f"Sanitized apksigner output:\n{sanitize_apksigner_output(output)}"
+        )
     reported_signers = int(count_match.group(1))
 
     digests = tuple(
@@ -622,7 +702,8 @@ def parse_apksigner_output(output: str) -> ApkSignatureInfo:
     )
     if reported_signers != 1 or len(digests) != 1:
         raise RenderError(
-            f"apksigner expected exactly 1 signer certificate digest, got count={reported_signers}, parsed={len(digests)}."
+            f"apksigner expected exactly 1 signer certificate digest, got count={reported_signers}, parsed={len(digests)}.\n"
+            f"Sanitized apksigner output:\n{sanitize_apksigner_output(output)}"
         )
 
     return ApkSignatureInfo(
@@ -635,10 +716,26 @@ def parse_apksigner_output(output: str) -> ApkSignatureInfo:
 
 def find_android_build_tools(
     explicit_dir: Path | None = None,
+    required_version: str | None = None,
     sdk_roots: Sequence[str | None] | None = None,
 ) -> Path:
     """Locate an Android SDK build-tools directory containing aapt2 and apksigner."""
+    if required_version is not None:
+        cleaned_version = required_version.strip()
+        if (
+            not cleaned_version
+            or "/" in cleaned_version
+            or "\\" in cleaned_version
+            or cleaned_version in (".", "..")
+        ):
+            raise RenderError(f"Invalid Android SDK build-tools version '{required_version}'.")
+        required_version = cleaned_version
+
     if explicit_dir is not None:
+        if required_version is not None and explicit_dir.name != required_version:
+            raise RenderError(
+                f"Build-tools directory '{explicit_dir}' does not match required version '{required_version}'."
+            )
         if (explicit_dir / "aapt2").is_file() and (explicit_dir / "apksigner").is_file():
             return explicit_dir
         raise RenderError(
@@ -655,6 +752,26 @@ def find_android_build_tools(
             "/usr/local/lib/android/sdk",
         ]
     )
+
+    if required_version is not None:
+        for root in roots:
+            if not root:
+                continue
+            pinned = Path(root) / "build-tools" / required_version
+            if (pinned / "aapt2").is_file() and (pinned / "apksigner").is_file():
+                return pinned
+        raise RenderError(
+            f"Required Android SDK build-tools version '{required_version}' containing "
+            "aapt2 and apksigner was not found."
+        )
+
+    # Prefer the pinned compatible build-tools version when available.
+    for root in roots:
+        if not root:
+            continue
+        pinned_default = Path(root) / "build-tools" / PINNED_BUILD_TOOLS_VERSION
+        if (pinned_default / "aapt2").is_file() and (pinned_default / "apksigner").is_file():
+            return pinned_default
 
     candidates: list[tuple[tuple[int, ...], Path]] = []
     for root in roots:
@@ -680,12 +797,23 @@ def find_android_build_tools(
 
 
 def inspect_apk_with_build_tools(
-    apk_path: Path, build_tools_dir: Path | None = None
+    apk_path: Path,
+    build_tools_dir: Path | None = None,
+    *,
+    build_tools_version: str | None = None,
+    min_sdk: int | None = None,
 ) -> ApkInspectionResult:
     """Run aapt2 and apksigner to extract APK metadata and verify its signature."""
-    resolved_dir = find_android_build_tools(explicit_dir=build_tools_dir)
+    resolved_dir = find_android_build_tools(
+        explicit_dir=build_tools_dir,
+        required_version=build_tools_version,
+    )
     aapt2 = resolved_dir / "aapt2"
     apksigner = resolved_dir / "apksigner"
+    apksigner_ver = get_tool_version(apksigner)
+    aapt2_ver = get_tool_version(aapt2)
+    tool_diag = f"build-tools={resolved_dir.name}, apksigner={apksigner_ver}, aapt2={aapt2_ver}"
+    print(f"Verification tools: {tool_diag}", file=sys.stderr)
 
     aapt2_proc = subprocess.run(
         [str(aapt2), "dump", "badging", str(apk_path)],
@@ -695,21 +823,29 @@ def inspect_apk_with_build_tools(
     )
     if aapt2_proc.returncode != 0:
         raise RenderError(
-            f"aapt2 failed for '{apk_path.name}' with exit code {aapt2_proc.returncode}."
+            f"aapt2 failed for '{apk_path.name}' with exit code {aapt2_proc.returncode} ({tool_diag})."
         )
     badging = parse_aapt2_badging(aapt2_proc.stdout)
 
+    apksigner_cmd = [str(apksigner), "verify", "--verbose", "--print-certs"]
+    if min_sdk is not None:
+        apksigner_cmd.extend(["--min-sdk-version", str(min_sdk)])
+    apksigner_cmd.append(str(apk_path))
+
     sig_proc = subprocess.run(
-        [str(apksigner), "verify", "--verbose", "--print-certs", str(apk_path)],
+        apksigner_cmd,
         capture_output=True,
         text=True,
         check=False,
     )
     if sig_proc.returncode != 0:
         raise RenderError(
-            f"apksigner verification failed for '{apk_path.name}' with exit code {sig_proc.returncode}."
+            f"apksigner verification failed for '{apk_path.name}' with exit code {sig_proc.returncode} ({tool_diag})."
         )
-    signature = parse_apksigner_output(sig_proc.stdout)
+    try:
+        signature = parse_apksigner_output(sig_proc.stdout)
+    except RenderError as exc:
+        raise RenderError(f"{exc}\nTools: {tool_diag}") from exc
     return ApkInspectionResult(badging=badging, signature=signature)
 
 
@@ -835,6 +971,7 @@ def load_and_verify_releases(
     config: AppConfig,
     assets_dir: Path | None,
     build_tools_dir: Path | None = None,
+    build_tools_version: str | None = None,
     apk_inspector: ApkInspector = inspect_apk_with_build_tools,
 ) -> list[ValidatedRelease]:
     """Validate GitHub Releases JSON, verify assets/checksums/APK, and return newest-first list."""
@@ -987,7 +1124,15 @@ def load_and_verify_releases(
                     f"{ctx}: SHA-256 mismatch for '{expected_apk_name}' "
                     f"(expected {expected_sha256}, computed {actual_sha256})."
                 )
-            inspection = apk_inspector(apk_file, build_tools_dir)
+            if apk_inspector is inspect_apk_with_build_tools:
+                inspection = inspect_apk_with_build_tools(
+                    apk_file,
+                    build_tools_dir,
+                    build_tools_version=build_tools_version,
+                    min_sdk=config.min_sdk,
+                )
+            else:
+                inspection = apk_inspector(apk_file, build_tools_dir)
             version_code = validate_apk_inspection(
                 inspection, config=config, version_tag=tag
             )
@@ -1281,6 +1426,7 @@ def render_site(
     output_dir: Path,
     current_release_json_path: Path | None = None,
     build_tools_dir: Path | None = None,
+    build_tools_version: str | None = None,
     apk_inspector: ApkInspector = inspect_apk_with_build_tools,
 ) -> dict[str, Any] | None:
     """Render the static website into output_dir and return release.json payload (or None)."""
@@ -1307,6 +1453,7 @@ def render_site(
             config=config,
             assets_dir=assets_dir,
             build_tools_dir=build_tools_dir,
+            build_tools_version=build_tools_version,
             apk_inspector=apk_inspector,
         )
 
@@ -1444,6 +1591,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional explicit Android SDK build-tools directory containing aapt2 and apksigner",
     )
     parser.add_argument(
+        "--build-tools-version",
+        type=str,
+        default=None,
+        help="Optional required Android SDK build-tools version (e.g. 36.0.0)",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("site/dist"),
@@ -1466,6 +1619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_dir=args.output_dir,
             current_release_json_path=args.current_release_json,
             build_tools_dir=args.build_tools_dir,
+            build_tools_version=args.build_tools_version,
         )
     except RenderError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
