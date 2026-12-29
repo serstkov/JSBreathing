@@ -1217,6 +1217,24 @@ def _render_hero_panel(config: AppConfig, latest: ValidatedRelease | None) -> st
       <a href="{release_url_esc}">GitHub Release</a>
     </div>
   </div>
+  <details class="install-help">
+    <summary>First time installing an APK?</summary>
+    <div class="install-help-body">
+      <p>An APK is an Android installation file. Because this app is downloaded directly rather than through Google Play, Android may require additional permission.</p>
+      <ol>
+        <li>Download the APK and open the downloaded file.</li>
+        <li>If prompted, tap Settings and enable <strong>Allow from this source</strong> for your browser or file manager.</li>
+        <li>Return to the installer and tap Install.</li>
+      </ol>
+      <p class="install-help-security-heading"><svg class="install-help-shield" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><strong>Your security matters</strong></p>
+      <ul>
+        <li>Download JSBreathing only from this official website.</li>
+        <li>Keep Google Play Protect enabled.</li>
+        <li>Do not ignore malware or harmful app warnings.</li>
+        <li>Turn off the installation permission again once the app is installed.</li>
+      </ul>
+    </div>
+  </details>
   <dl class="apk-meta">
     <div>
       <dt>Version</dt>
