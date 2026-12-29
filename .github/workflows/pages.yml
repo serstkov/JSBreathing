@@ -15,8 +15,31 @@ on:
 permissions: {}
 
 concurrency:
-  group: pages
+  # Isolate ineligible/cancelled workflow_run events into unique per-run groups so they
+  # never enter the `pages` queue or displace pending legitimate deployments, and use
+  # `queue: max` so multiple legitimate/manual runs queue safely in FIFO order.
+  group: >-
+    ${{
+      (
+        github.repository == 'serstkov/JSBreathing' &&
+        github.ref == 'refs/heads/main' &&
+        (
+          github.event_name == 'workflow_dispatch' ||
+          (
+            github.event_name == 'workflow_run' &&
+            github.event.workflow_run.name == 'Detect Release for Pages' &&
+            github.event.workflow_run.path == '.github/workflows/release-pages-trigger.yml' &&
+            github.event.workflow_run.repository.full_name == 'serstkov/JSBreathing' &&
+            github.event.workflow_run.head_repository.full_name == 'serstkov/JSBreathing' &&
+            github.event.workflow_run.event == 'release' &&
+            github.event.workflow_run.conclusion == 'success' &&
+            startsWith(github.event.workflow_run.head_branch, 'v')
+          )
+        )
+      ) && 'pages' || format('pages-ignored-{0}', github.run_id)
+    }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
@@ -33,7 +56,8 @@ jobs:
           github.event.workflow_run.repository.full_name == 'serstkov/JSBreathing' &&
           github.event.workflow_run.head_repository.full_name == 'serstkov/JSBreathing' &&
           github.event.workflow_run.event == 'release' &&
-          github.event.workflow_run.conclusion == 'success'
+          github.event.workflow_run.conclusion == 'success' &&
+          startsWith(github.event.workflow_run.head_branch, 'v')
         )
       )
     runs-on: ubuntu-latest
@@ -42,6 +66,7 @@ jobs:
       contents: read
     outputs:
       should_deploy: ${{ (steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.should_deploy == 'true') && 'true' || 'false' }}
+      release_content_digest: ${{ steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.release_content_digest || '' }}
     steps:
       - name: Checkout trusted main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,7 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           WORK_DIR="${RUNNER_TEMP}/pages-release-inputs"
-          rm -rf "$WORK_DIR"
+          rm -rf "$WORK_DIR" "${RUNNER_TEMP}/pages-last-deployed-digest.json"
           mkdir -p "$WORK_DIR"
 
           python3 scripts/fetch_releases.py \
@@ -118,6 +143,16 @@ jobs:
           echo "build_tools_dir=${BUILD_TOOLS_DIR}" >> "$GITHUB_OUTPUT"
           echo "build_tools_version=${ANDROID_BUILD_TOOLS_VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Restore last deployed release digest marker
+        if: github.event_name == 'workflow_run' && steps.fetch.outputs.release_eligible == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pages-last-deployed-digest.json
+          key: pages-last-deployed-v1-restore-only
+          restore-keys: |
+            pages-last-deployed-v1-
+
       - name: Render verified static site
         id: render
         if: steps.fetch.outputs.release_eligible == 'true'
@@ -146,13 +181,17 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
           )
           if [ -n "$TRIGGER_TAG" ]; then
-            args+=(--trigger-tag "$TRIGGER_TAG")
+            args+=(--trigger-tag="$TRIGGER_TAG")
           fi
           if [ "$HAS_LIVE_RELEASE" = "true" ] && [ -n "$CURRENT_RELEASE_JSON" ]; then
             args+=(--current-release-json "$CURRENT_RELEASE_JSON")
           fi
           if [ -n "$LIVE_RELEASE_DIGEST" ]; then
             args+=(--live-release-digest "$LIVE_RELEASE_DIGEST")
+          fi
+          LAST_DEPLOYED_MARKER="${RUNNER_TEMP}/pages-last-deployed-digest.json"
+          if [ -f "$LAST_DEPLOYED_MARKER" ]; then
+            args+=(--last-deployed-state "$LAST_DEPLOYED_MARKER")
           fi
           if [ "$HAS_STABLE_RELEASE" = "true" ] && [ -n "$BUILD_TOOLS_DIR" ]; then
             args+=(--build-tools-dir "$BUILD_TOOLS_DIR" --build-tools-version "$BUILD_TOOLS_VERSION")
@@ -216,3 +255,23 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+      - name: Write deployed release digest marker
+        if: needs.build.outputs.release_content_digest != ''
+        env:
+          RELEASE_CONTENT_DIGEST: ${{ needs.build.outputs.release_content_digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_CONTENT_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Invalid release_content_digest format." >&2
+            exit 1
+          fi
+          printf '{"releaseContentDigest":"%s"}\n' "$RELEASE_CONTENT_DIGEST" > "${RUNNER_TEMP}/pages-last-deployed-digest.json"
+
+      - name: Record last deployed release digest
+        if: needs.build.outputs.release_content_digest != ''
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pages-last-deployed-digest.json
+          key: pages-last-deployed-v1-${{ github.run_id }}-${{ github.run_attempt }}

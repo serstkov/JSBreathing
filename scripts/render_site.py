@@ -1222,6 +1222,34 @@ def extract_release_content_digest(html_text: str) -> str | None:
     return match.group(1)
 
 
+def load_last_deployed_digest(path: Path) -> str | None:
+    """Load and strictly validate a cached post-deploy release-content digest marker.
+
+    Returns a normalized 64-char lowercase hex digest or None if missing or malformed
+    (never executing or trusting invalid cache content; caller falls back to live site checks).
+    """
+    if not path.is_file():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+        if len(raw_bytes) > 4096:
+            raise RenderError("Cached last-deployed marker exceeded 4096 bytes.")
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise RenderError("Cached last-deployed marker must be a JSON object.")
+        raw_digest = parsed.get("releaseContentDigest")
+        if not isinstance(raw_digest, str) or not raw_digest.strip():
+            raise RenderError("Cached last-deployed marker is missing releaseContentDigest.")
+        return normalize_sha256_hex(raw_digest, "cached last-deployed release")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RenderError) as exc:
+        print(
+            f"WARNING: Ignoring invalid cached last-deployed state '{path}' ({exc}); "
+            "falling back to live site comparison.",
+            file=sys.stderr,
+        )
+        return None
+
+
 def evaluate_deploy_decision(
     *,
     deploy_mode: str,
@@ -1230,13 +1258,15 @@ def evaluate_deploy_decision(
     live_release_payload: dict[str, Any] | None,
     live_release_digest: str | None,
     trigger_tag: str | None = None,
+    last_deployed_digest: str | None = None,
 ) -> tuple[bool, str]:
     """Determine whether a verified site render should be deployed to GitHub Pages.
 
     Manual (`always`) runs always deploy so operators can recover outages or publish
     website template/copy changes even when release metadata is unchanged.
     Automatic (`auto`) runs only deploy when at least one verified stable release
-    exists and its rendered public release content differs from the currently live site.
+    exists and its rendered public release content differs from the last confirmed
+    main-branch deployment (or, on cache miss, the currently live site).
     """
     if deploy_mode == "always":
         return True, "manual-dispatch"
@@ -1245,6 +1275,17 @@ def evaluate_deploy_decision(
 
     if latest_payload is None:
         return False, "no-stable-release"
+
+    normalized_cached_digest = (
+        normalize_sha256_hex(last_deployed_digest, "cached last-deployed release")
+        if last_deployed_digest
+        else None
+    )
+    if normalized_cached_digest is not None:
+        if candidate_digest is not None and candidate_digest == normalized_cached_digest:
+            return False, "unchanged-cached-release-digest"
+        return True, "cached-release-digest-changed"
+
     if live_release_payload is None:
         return True, "initial-release"
 
@@ -1728,6 +1769,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional SHA-256 release-content digest read from currently live index.html",
     )
     parser.add_argument(
+        "--last-deployed-state",
+        type=Path,
+        default=None,
+        help="Optional path to cached JSON marker recording the last deployed releaseContentDigest",
+    )
+    parser.add_argument(
         "--trigger-tag",
         type=str,
         default="",
@@ -1777,6 +1824,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if isinstance(parsed_live, dict):
                 live_release_payload = parsed_live
 
+        last_deployed_digest = (
+            load_last_deployed_digest(args.last_deployed_state)
+            if args.last_deployed_state is not None
+            else None
+        )
+
         should_deploy, deploy_reason = evaluate_deploy_decision(
             deploy_mode=args.deploy_mode,
             latest_payload=payload,
@@ -1784,6 +1837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             live_release_payload=live_release_payload,
             live_release_digest=live_digest,
             trigger_tag=trigger_tag,
+            last_deployed_digest=last_deployed_digest,
         )
     except RenderError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
