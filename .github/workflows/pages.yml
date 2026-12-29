@@ -67,6 +67,7 @@ jobs:
     outputs:
       should_deploy: ${{ (steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.should_deploy == 'true') && 'true' || 'false' }}
       release_content_digest: ${{ steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.release_content_digest || '' }}
+      deploy_timestamp: ${{ steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.deploy_timestamp || '' }}
     steps:
       - name: Checkout trusted main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -149,9 +150,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/pages-last-deployed-digest.json
-          key: pages-last-deployed-v1-restore-only
+          key: pages-last-deployed-v2-restore-only
           restore-keys: |
-            pages-last-deployed-v1-
+            pages-last-deployed-v2-
 
       - name: Render verified static site
         id: render
@@ -166,11 +167,12 @@ jobs:
           ASSETS_DIR: ${{ steps.fetch.outputs.assets_dir }}
           CURRENT_RELEASE_JSON: ${{ steps.fetch.outputs.current_release_json }}
           LIVE_RELEASE_DIGEST: ${{ steps.fetch.outputs.live_release_digest }}
-          LIVE_DEPLOY_RUN: ${{ steps.fetch.outputs.live_deploy_run }}
+          LIVE_DEPLOY_TIMESTAMP: ${{ steps.fetch.outputs.live_deploy_timestamp }}
           BUILD_TOOLS_DIR: ${{ steps.build_tools.outputs.build_tools_dir }}
           BUILD_TOOLS_VERSION: ${{ steps.build_tools.outputs.build_tools_version }}
         run: |
           set -euo pipefail
+          DEPLOY_TIMESTAMP="$(python3 -c 'import datetime as dt; print(dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))')"
           args=(
             --config site/app-config.json
             --template site/index.template.html
@@ -180,6 +182,7 @@ jobs:
             --assets-dir "$ASSETS_DIR"
             --output-dir site/dist
             --deploy-mode "$DEPLOY_MODE"
+            --deploy-timestamp "$DEPLOY_TIMESTAMP"
             --deploy-run "$DEPLOY_RUN"
             --github-output "$GITHUB_OUTPUT"
           )
@@ -192,8 +195,8 @@ jobs:
           if [ -n "$LIVE_RELEASE_DIGEST" ]; then
             args+=(--live-release-digest "$LIVE_RELEASE_DIGEST")
           fi
-          if [ -n "$LIVE_DEPLOY_RUN" ]; then
-            args+=(--live-deploy-run "$LIVE_DEPLOY_RUN")
+          if [ -n "$LIVE_DEPLOY_TIMESTAMP" ]; then
+            args+=(--live-deploy-timestamp "$LIVE_DEPLOY_TIMESTAMP")
           fi
           LAST_DEPLOYED_MARKER="${RUNNER_TEMP}/pages-last-deployed-digest.json"
           if [ -f "$LAST_DEPLOYED_MARKER" ]; then
@@ -263,9 +266,10 @@ jobs:
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
       - name: Write deployed release digest marker
-        if: needs.build.outputs.release_content_digest != ''
+        if: needs.build.outputs.release_content_digest != '' && needs.build.outputs.deploy_timestamp != ''
         env:
           RELEASE_CONTENT_DIGEST: ${{ needs.build.outputs.release_content_digest }}
+          DEPLOY_TIMESTAMP: ${{ needs.build.outputs.deploy_timestamp }}
           DEPLOY_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -273,16 +277,20 @@ jobs:
             echo "ERROR: Invalid release_content_digest format." >&2
             exit 1
           fi
+          if [[ ! "$DEPLOY_TIMESTAMP" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$ ]]; then
+            echo "ERROR: Invalid deploy_timestamp format." >&2
+            exit 1
+          fi
           if [[ ! "$DEPLOY_RUN" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]; then
             echo "ERROR: Invalid deploy_run format." >&2
             exit 1
           fi
-          printf '{"releaseContentDigest":"%s","deployRun":"%s"}\n' "$RELEASE_CONTENT_DIGEST" "$DEPLOY_RUN" > "${RUNNER_TEMP}/pages-last-deployed-digest.json"
+          printf '{"releaseContentDigest":"%s","deployTimestamp":"%s","deployRun":"%s"}\n' "$RELEASE_CONTENT_DIGEST" "$DEPLOY_TIMESTAMP" "$DEPLOY_RUN" > "${RUNNER_TEMP}/pages-last-deployed-digest.json"
 
       - name: Record last deployed release digest
-        if: needs.build.outputs.release_content_digest != ''
+        if: needs.build.outputs.release_content_digest != '' && needs.build.outputs.deploy_timestamp != ''
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/pages-last-deployed-digest.json
-          key: pages-last-deployed-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: pages-last-deployed-v2-${{ github.run_id }}-${{ github.run_attempt }}

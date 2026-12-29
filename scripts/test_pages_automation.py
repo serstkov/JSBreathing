@@ -192,13 +192,17 @@ class WorkflowSecurityAndStructureTests(unittest.TestCase):
         self.assertIn('ANDROID_BUILD_TOOLS_VERSION: "36.0.0"', build_block)
 
         # Post-deploy advisory cache marker uses built-in actions/cache (no extra permissions),
-        # runs only after deploy-pages succeeds, records deployRun, and never interpolates expressions in shell.
+        # runs only after deploy-pages succeeds, orders by UTC deployTimestamp (retaining deployRun
+        # for identification only), and never interpolates expressions in shell.
         self.assertIn("actions/cache/restore@", build_block)
-        self.assertIn("pages-last-deployed-v1-", build_block)
+        self.assertIn("pages-last-deployed-v2-", build_block)
+        self.assertIn("--deploy-timestamp", build_block)
+        self.assertIn("--live-deploy-timestamp", build_block)
         self.assertIn("--deploy-run", build_block)
-        self.assertIn("--live-deploy-run", build_block)
         self.assertIn("actions/cache/save@", deploy_block)
+        self.assertIn("deployTimestamp", deploy_block)
         self.assertIn("deployRun", deploy_block)
+        self.assertIn("pages-last-deployed-v2-", deploy_block)
         deploy_pages_idx = deploy_block.index("uses: actions/deploy-pages@")
         cache_save_idx = deploy_block.index("uses: actions/cache/save@")
         self.assertLess(deploy_pages_idx, cache_save_idx)
@@ -225,17 +229,18 @@ class ReleaseEligibilityAndLiveDigestTests(unittest.TestCase):
                 html_doc = (
                     "<!doctype html><html><head>"
                     f'<meta name="jsbreathing-release-digest" content="{expected_digest}">'
+                    '<meta name="jsbreathing-deploy-timestamp" content="2026-12-29T18:00:00.123456Z">'
                     '<meta name="jsbreathing-deploy-run" content="52400000100-1">'
                     "</head></html>"
                 )
                 return _FakeResponse(html_doc.encode("utf-8"))
 
-        digest, deploy_run = fetch_releases.fetch_live_site_metadata(
+        digest, deploy_timestamp = fetch_releases.fetch_live_site_metadata(
             "https://serstkov.github.io/JSBreathing/",
             opener_factory=lambda *_h: _HtmlWithDigestOpener(),
         )
         self.assertEqual(digest, expected_digest)
-        self.assertEqual(deploy_run, "52400000100-1")
+        self.assertEqual(deploy_timestamp, "2026-12-29T18:00:00.123456Z")
         self.assertEqual(captured_headers.get("Cache-control"), "no-cache")
         self.assertEqual(
             fetch_releases.fetch_live_release_digest(
@@ -244,6 +249,24 @@ class ReleaseEligibilityAndLiveDigestTests(unittest.TestCase):
             ),
             expected_digest,
         )
+
+        # Malformed live deploy timestamp meta is safely ignored (returns None) while preserving digest.
+        class _MalformedTsOpener:
+            def open(self, _req: Request, timeout: int = 30) -> _FakeResponse:
+                html_doc = (
+                    "<!doctype html><html><head>"
+                    f'<meta name="jsbreathing-release-digest" content="{expected_digest}">'
+                    '<meta name="jsbreathing-deploy-timestamp" content="2026-99-99T18:00:00.000000Z">'
+                    "</head></html>"
+                )
+                return _FakeResponse(html_doc.encode("utf-8"))
+
+        digest_m, ts_m = fetch_releases.fetch_live_site_metadata(
+            "https://serstkov.github.io/JSBreathing/",
+            opener_factory=lambda *_h: _MalformedTsOpener(),
+        )
+        self.assertEqual(digest_m, expected_digest)
+        self.assertIsNone(ts_m)
 
         class _LegacyHtmlOpener:
             def open(self, _req: Request, timeout: int = 30) -> _FakeResponse:
@@ -479,7 +502,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         deploy_mode: str,
         current_release_json: Path | None = None,
         live_release_digest: str = "",
-        live_deploy_run: str = "",
+        live_deploy_timestamp: str = "",
+        deploy_timestamp: str = "",
         deploy_run: str = "",
         last_deployed_state: Path | None = None,
         trigger_tag: str = "",
@@ -511,8 +535,10 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             argv += ["--current-release-json", str(current_release_json)]
         if live_release_digest:
             argv += ["--live-release-digest", live_release_digest]
-        if live_deploy_run:
-            argv += ["--live-deploy-run", live_deploy_run]
+        if live_deploy_timestamp:
+            argv += ["--live-deploy-timestamp", live_deploy_timestamp]
+        if deploy_timestamp:
+            argv += ["--deploy-timestamp", deploy_timestamp]
         if deploy_run:
             argv += ["--deploy-run", deploy_run]
         if last_deployed_state is not None:
@@ -764,27 +790,33 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             published_at="2026-12-28T19:22:48Z",
         )
 
-        # Render stale live baseline representing v1.0.0 deployed at run 100-1 still served by CDN.
+        ts_v10 = "2026-12-29T18:00:00.000000Z"
+        ts_r1 = "2026-12-29T18:01:00.000000Z"
+        ts_r2 = "2026-12-29T18:02:00.000000Z"
+        ts_r3 = "2026-12-29T18:03:00.000000Z"
+
+        # Render stale live baseline representing v1.0.0 deployed at ts_v10 still served by CDN.
         out_stale_v10 = self.tmp_dir / "dist_stale_v10"
         rc_v10, out_v10 = self._run_render_cli(
             releases=[v10],
             output_dir=out_stale_v10,
             deploy_mode="always",
+            deploy_timestamp=ts_v10,
             deploy_run="100-1",
             build_tools_dir=bt_v10,
         )
         self.assertEqual(rc_v10, 0)
-        self.assertIn(
-            '<meta name="jsbreathing-deploy-run" content="100-1">',
-            (out_stale_v10 / "index.html").read_text(encoding="utf-8"),
-        )
+        v10_html = (out_stale_v10 / "index.html").read_text(encoding="utf-8")
+        self.assertIn(f'<meta name="jsbreathing-deploy-timestamp" content="{ts_v10}">', v10_html)
+        self.assertIn('<meta name="jsbreathing-deploy-run" content="100-1">', v10_html)
+        self.assertEqual(out_v10["deploy_timestamp"], ts_v10)
         stale_live_release_json = out_stale_v10 / "release.json"
         stale_live_digest = out_v10["release_content_digest"]
 
         # Match production staging: only latest release (v1.1.0) APK is staged on disk.
         (self.assets_dir / "v1.0.0" / "jsbreathing-v1.0.0.apk").unlink()
 
-        # Run 101-1 deployed v1.1.0 (content A = digest D1) and recorded it in cache.
+        # Run 101-1 deployed v1.1.0 (content A = digest D1) at ts_r1 and recorded it in cache.
         out_run1 = self.tmp_dir / "dist_run1"
         rc_r1, out_r1 = self._run_render_cli(
             releases=[v11, v10],
@@ -792,7 +824,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             deploy_mode="auto",
             current_release_json=stale_live_release_json,
             live_release_digest=stale_live_digest,
-            live_deploy_run="100-1",
+            live_deploy_timestamp=ts_v10,
+            deploy_timestamp=ts_r1,
             deploy_run="101-1",
             trigger_tag="v1.1.0",
             build_tools_dir=self.build_tools_dir,
@@ -803,19 +836,27 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
 
         cache_marker = self.tmp_dir / "pages-last-deployed-digest.json"
         cache_marker.write_text(
-            json.dumps({"releaseContentDigest": digest_d1, "deployRun": "101-1"}) + "\n",
+            json.dumps(
+                {
+                    "releaseContentDigest": digest_d1,
+                    "deployTimestamp": ts_r1,
+                    "deployRun": "101-1",
+                }
+            )
+            + "\n",
             encoding="utf-8",
         )
 
-        # 1. Sequential duplicate arrives while CDN STILL serves stale run 100-1 (v1.0.0):
-        # cache (101-1) > live (100-1) and cached D1 == candidate D1 -> skipped!
+        # 1. Sequential duplicate arrives while CDN STILL serves stale ts_v10 (v1.0.0):
+        # cache (ts_r1) > live (ts_v10) and cached D1 == candidate D1 -> skipped!
         rc_dup, out_dup = self._run_render_cli(
             releases=[v11, v10],
             output_dir=self.tmp_dir / "dist_stale_cdn_dup",
             deploy_mode="auto",
             current_release_json=stale_live_release_json,
             live_release_digest=stale_live_digest,
-            live_deploy_run="100-1",
+            live_deploy_timestamp=ts_v10,
+            deploy_timestamp=ts_r2,
             deploy_run="102-1",
             last_deployed_state=cache_marker,
             trigger_tag="v1.1.0",
@@ -825,8 +866,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         self.assertEqual(out_dup["should_deploy"], "false")
         self.assertEqual(out_dup["deploy_reason"], "unchanged-cached-release-digest")
 
-        # 2. Genuine edit (content B = digest D2) arrives while CDN is STILL stale at 100-1:
-        # cache (101-1) > live (100-1) and D2 != cached D1 -> deploys!
+        # 2. Genuine edit (content B = digest D2) arrives while CDN is STILL stale at ts_v10:
+        # cache (ts_r1) > live (ts_v10) and D2 != cached D1 -> deploys!
         v11_edited = dict(v11, body="- Added voice improvements\n- Clarified upgrade notes")
         out_run2 = self.tmp_dir / "dist_stale_cdn_edit"
         rc_edit, out_edit = self._run_render_cli(
@@ -835,7 +876,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             deploy_mode="auto",
             current_release_json=stale_live_release_json,
             live_release_digest=stale_live_digest,
-            live_deploy_run="100-1",
+            live_deploy_timestamp=ts_v10,
+            deploy_timestamp=ts_r2,
             deploy_run="102-1",
             last_deployed_state=cache_marker,
             trigger_tag="v1.1.0",
@@ -847,10 +889,17 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         digest_d2 = out_edit["release_content_digest"]
         self.assertNotEqual(digest_d2, digest_d1)
 
-        # 3. Immediate revert back to D1 after D2 deployed at 102-1 while CDN is stale at 101-1 (D1):
-        # cache (102-1) > live (101-1) and cached D2 != candidate D1 -> deploys revert cleanly!
+        # 3. Immediate revert back to D1 after D2 deployed at ts_r2 while CDN is stale at ts_r1 (D1):
+        # cache (ts_r2) > live (ts_r1) and cached D2 != candidate D1 -> deploys revert cleanly!
         cache_marker.write_text(
-            json.dumps({"releaseContentDigest": digest_d2, "deployRun": "102-1"}) + "\n",
+            json.dumps(
+                {
+                    "releaseContentDigest": digest_d2,
+                    "deployTimestamp": ts_r2,
+                    "deployRun": "102-1",
+                }
+            )
+            + "\n",
             encoding="utf-8",
         )
         rc_revert, out_revert = self._run_render_cli(
@@ -859,7 +908,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             deploy_mode="auto",
             current_release_json=out_run1 / "release.json",
             live_release_digest=digest_d1,
-            live_deploy_run="101-1",
+            live_deploy_timestamp=ts_r1,
+            deploy_timestamp=ts_r3,
             deploy_run="103-1",
             last_deployed_state=cache_marker,
             trigger_tag="v1.1.0",
@@ -871,7 +921,14 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
 
         # 4. Manual workflow_dispatch always deploys even when cached marker matches candidate.
         cache_marker.write_text(
-            json.dumps({"releaseContentDigest": digest_d1, "deployRun": "101-1"}) + "\n",
+            json.dumps(
+                {
+                    "releaseContentDigest": digest_d1,
+                    "deployTimestamp": ts_r1,
+                    "deployRun": "101-1",
+                }
+            )
+            + "\n",
             encoding="utf-8",
         )
         rc_manual, out_manual = self._run_render_cli(
@@ -880,7 +937,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             deploy_mode="always",
             current_release_json=out_run1 / "release.json",
             live_release_digest=digest_d1,
-            live_deploy_run="101-1",
+            live_deploy_timestamp=ts_r1,
+            deploy_timestamp=ts_r3,
             deploy_run="104-1",
             last_deployed_state=cache_marker,
             build_tools_dir=self.build_tools_dir,
@@ -889,10 +947,11 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         self.assertEqual(out_manual["should_deploy"], "true")
         self.assertEqual(out_manual["deploy_reason"], "manual-dispatch")
 
-        # 5. Malformed or legacy (missing deployRun) cache markers are ignored safely.
+        # 5. Malformed, legacy (missing deployTimestamp), or invalid-timestamp cache markers are ignored safely.
         for bad_name, bad_payload in [
             ("corrupt-marker.json", "{not-valid-json"),
-            ("missing-run-marker.json", json.dumps({"releaseContentDigest": digest_d1})),
+            ("missing-ts-marker.json", json.dumps({"releaseContentDigest": digest_d1, "deployRun": "101-1"})),
+            ("bad-ts-marker.json", json.dumps({"releaseContentDigest": digest_d1, "deployTimestamp": "not-a-timestamp"})),
         ]:
             bad_marker = self.tmp_dir / bad_name
             bad_marker.write_text(bad_payload, encoding="utf-8")
@@ -902,7 +961,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
                 deploy_mode="auto",
                 current_release_json=out_run1 / "release.json",
                 live_release_digest=digest_d1,
-                live_deploy_run="101-1",
+                live_deploy_timestamp=ts_r1,
+                deploy_timestamp=ts_r3,
                 deploy_run="105-1",
                 last_deployed_state=bad_marker,
                 trigger_tag="v1.1.0",
@@ -914,8 +974,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
 
     def test_stale_cache_after_failed_cache_save_never_overrides_confirmed_live_content(self) -> None:
         # Regression for reproduced 85a9064 bug:
-        # 1. Content A deployed and cached at run 100-1.
-        # 2. Content B deployed at run 101-1, but cache save FAILED (live shows B @ 101-1, cache still has A @ 100-1).
+        # 1. Content A deployed and cached at T1 (run 100-1).
+        # 2. Content B deployed at T2 (run 101-1), but cache save FAILED (live shows B @ T2, cache still has A @ T1).
         # 3. Reverting notes back to A MUST deploy (must NOT skip due to stale cache A).
         # 4. Repeating B MUST skip (must NOT redeploy due to stale cache A).
         v10_bytes = b"apk-bytes-v10"
@@ -927,11 +987,17 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         v11_a, _ = build_release_fixture("v1.1.0", apk_bytes=v11_bytes, body="- Notes version A")
         v11_b = dict(v11_a, body="- Notes version B")
 
+        ts_a = "2026-12-29T18:00:00.000000Z"
+        ts_b = "2026-12-29T18:05:00.000000Z"
+        ts_c = "2026-12-29T18:10:00.000000Z"
+        ts_d = "2026-12-29T18:15:00.000000Z"
+
         out_a = self.tmp_dir / "dist_content_a"
         rc_a, res_a = self._run_render_cli(
             releases=[v11_a, v10],
             output_dir=out_a,
             deploy_mode="always",
+            deploy_timestamp=ts_a,
             deploy_run="100-1",
             build_tools_dir=self.build_tools_dir,
         )
@@ -943,6 +1009,7 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             releases=[v11_b, v10],
             output_dir=out_b,
             deploy_mode="always",
+            deploy_timestamp=ts_b,
             deploy_run="101-1",
             build_tools_dir=self.build_tools_dir,
         )
@@ -950,10 +1017,17 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         digest_b = res_b["release_content_digest"]
         self.assertNotEqual(digest_a, digest_b)
 
-        # Cache still contains stale A @ 100-1 while live site confirms B @ 101-1.
+        # Cache still contains stale A @ ts_a while live site confirms B @ ts_b.
         stale_cache = self.tmp_dir / "stale-cache-a.json"
         stale_cache.write_text(
-            json.dumps({"releaseContentDigest": digest_a, "deployRun": "100-1"}) + "\n",
+            json.dumps(
+                {
+                    "releaseContentDigest": digest_a,
+                    "deployTimestamp": ts_a,
+                    "deployRun": "100-1",
+                }
+            )
+            + "\n",
             encoding="utf-8",
         )
 
@@ -964,7 +1038,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             deploy_mode="auto",
             current_release_json=out_b / "release.json",
             live_release_digest=digest_b,
-            live_deploy_run="101-1",
+            live_deploy_timestamp=ts_b,
+            deploy_timestamp=ts_c,
             deploy_run="102-1",
             last_deployed_state=stale_cache,
             trigger_tag="v1.1.0",
@@ -981,7 +1056,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             deploy_mode="auto",
             current_release_json=out_b / "release.json",
             live_release_digest=digest_b,
-            live_deploy_run="101-1",
+            live_deploy_timestamp=ts_b,
+            deploy_timestamp=ts_c,
             deploy_run="102-1",
             last_deployed_state=stale_cache,
             trigger_tag="v1.1.0",
@@ -991,11 +1067,18 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         self.assertEqual(out_repeat_b["should_deploy"], "false")
         self.assertEqual(out_repeat_b["deploy_reason"], "unchanged-release-content")
 
-        # ABA scenario: A @ 100-1 -> B @ 101-1 (cached) -> A @ 102-1 (cache save failed) -> re-apply B.
-        # Live confirms A @ 102-1 > cache B @ 101-1, so re-applying B MUST deploy!
+        # ABA scenario: A @ ts_a -> B @ ts_b (cached) -> A @ ts_c (cache save failed) -> re-apply B.
+        # Live confirms A @ ts_c > cache B @ ts_b, so re-applying B MUST deploy!
         stale_cache_b = self.tmp_dir / "stale-cache-b.json"
         stale_cache_b.write_text(
-            json.dumps({"releaseContentDigest": digest_b, "deployRun": "101-1"}) + "\n",
+            json.dumps(
+                {
+                    "releaseContentDigest": digest_b,
+                    "deployTimestamp": ts_b,
+                    "deployRun": "101-1",
+                }
+            )
+            + "\n",
             encoding="utf-8",
         )
         rc_aba, out_aba = self._run_render_cli(
@@ -1004,7 +1087,8 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
             deploy_mode="auto",
             current_release_json=out_a / "release.json",
             live_release_digest=digest_a,
-            live_deploy_run="102-1",
+            live_deploy_timestamp=ts_c,
+            deploy_timestamp=ts_d,
             deploy_run="103-1",
             last_deployed_state=stale_cache_b,
             trigger_tag="v1.1.0",
@@ -1014,14 +1098,45 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         self.assertEqual(out_aba["should_deploy"], "true")
         self.assertEqual(out_aba["deploy_reason"], "latest-release-changed")
 
-        # Legacy live page (no jsbreathing-deploy-run meta): cache must NOT override confirmed live B.
+        # Equal / ambiguous timestamps (cached_ts == live_ts): cache must NOT override confirmed live B.
+        equal_ts_cache = self.tmp_dir / "equal-ts-cache-a.json"
+        equal_ts_cache.write_text(
+            json.dumps(
+                {
+                    "releaseContentDigest": digest_a,
+                    "deployTimestamp": ts_b,
+                    "deployRun": "100-1",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rc_equal, out_equal = self._run_render_cli(
+            releases=[v11_a, v10],
+            output_dir=self.tmp_dir / "dist_equal_ts_no_override",
+            deploy_mode="auto",
+            current_release_json=out_b / "release.json",
+            live_release_digest=digest_b,
+            live_deploy_timestamp=ts_b,
+            deploy_timestamp=ts_d,
+            deploy_run="103-1",
+            last_deployed_state=equal_ts_cache,
+            trigger_tag="v1.1.0",
+            build_tools_dir=self.build_tools_dir,
+        )
+        self.assertEqual(rc_equal, 0)
+        self.assertEqual(out_equal["should_deploy"], "true")
+        self.assertEqual(out_equal["deploy_reason"], "latest-release-changed")
+
+        # Legacy live page (no jsbreathing-deploy-timestamp meta): cache must NOT override confirmed live B.
         rc_legacy_revert, out_legacy_revert = self._run_render_cli(
             releases=[v11_a, v10],
             output_dir=self.tmp_dir / "dist_legacy_no_override",
             deploy_mode="auto",
             current_release_json=out_b / "release.json",
             live_release_digest=digest_b,
-            live_deploy_run="",
+            live_deploy_timestamp="",
+            deploy_timestamp=ts_d,
             deploy_run="103-1",
             last_deployed_state=stale_cache,
             trigger_tag="v1.1.0",
@@ -1030,6 +1145,104 @@ class DeployDecisionAndDeduplicationTests(unittest.TestCase):
         self.assertEqual(rc_legacy_revert, 0)
         self.assertEqual(out_legacy_revert["should_deploy"], "true")
         self.assertEqual(out_legacy_revert["deploy_reason"], "latest-release-changed")
+
+    def test_older_run_id_rerun_later_orders_by_utc_timestamp_not_run_id(self) -> None:
+        # Exact Codex P2 reproduction on dea73c3:
+        # - Run 200-1 deploys A at T1 (18:00:00Z).
+        # - Older run 100-2 reruns LATER at T2 (18:05:00Z) and deploys B (cached with deployRun 100-2, ts T2).
+        # - CDN still shows stale A (from run 200-1 at T1).
+        # - Genuine revert back to A MUST deploy (must NOT skip because run_id 100 < 200).
+        # - Duplicate B while CDN still shows stale A MUST skip (cache T2 > live T1 and digest matches B).
+        v10_bytes = b"apk-bytes-v10"
+        v11_bytes = b"apk-bytes-v11"
+        self._stage_fixture("v1.0.0", v10_bytes, include_apk=False)
+        self._stage_fixture("v1.1.0", v11_bytes, include_apk=True)
+
+        v10, _ = build_release_fixture("v1.0.0", apk_bytes=v10_bytes, body="- Initial release")
+        v11_a, _ = build_release_fixture("v1.1.0", apk_bytes=v11_bytes, body="- Notes version A")
+        v11_b = dict(v11_a, body="- Notes version B")
+
+        ts_run200 = "2026-12-29T18:00:00.000000Z"
+        ts_rerun100 = "2026-12-29T18:05:00.000000Z"
+        ts_next = "2026-12-29T18:06:00.000000Z"
+
+        # Run 200-1 deploys A at 18:00:00Z.
+        out_200 = self.tmp_dir / "dist_run_200_a"
+        rc_200, res_200 = self._run_render_cli(
+            releases=[v11_a, v10],
+            output_dir=out_200,
+            deploy_mode="always",
+            deploy_timestamp=ts_run200,
+            deploy_run="200-1",
+            build_tools_dir=self.build_tools_dir,
+        )
+        self.assertEqual(rc_200, 0)
+        digest_a = res_200["release_content_digest"]
+
+        # Older run 100-2 reruns later at 18:05:00Z and deploys B.
+        out_100_rerun = self.tmp_dir / "dist_rerun_100_b"
+        rc_100, res_100 = self._run_render_cli(
+            releases=[v11_b, v10],
+            output_dir=out_100_rerun,
+            deploy_mode="always",
+            deploy_timestamp=ts_rerun100,
+            deploy_run="100-2",
+            build_tools_dir=self.build_tools_dir,
+        )
+        self.assertEqual(rc_100, 0)
+        digest_b = res_100["release_content_digest"]
+        self.assertNotEqual(digest_a, digest_b)
+
+        cache_from_rerun_100 = self.tmp_dir / "cache-rerun-100-2.json"
+        cache_from_rerun_100.write_text(
+            json.dumps(
+                {
+                    "releaseContentDigest": digest_b,
+                    "deployTimestamp": ts_rerun100,
+                    "deployRun": "100-2",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Genuine revert to A while CDN still serves stale A from run 200-1 (18:00:00Z):
+        # cache timestamp (18:05:00Z) > live timestamp (18:00:00Z) -> compares against B -> deploys A!
+        rc_revert, out_revert = self._run_render_cli(
+            releases=[v11_a, v10],
+            output_dir=self.tmp_dir / "dist_codex_revert_a",
+            deploy_mode="auto",
+            current_release_json=out_200 / "release.json",
+            live_release_digest=digest_a,
+            live_deploy_timestamp=ts_run200,
+            deploy_timestamp=ts_next,
+            deploy_run="201-1",
+            last_deployed_state=cache_from_rerun_100,
+            trigger_tag="v1.1.0",
+            build_tools_dir=self.build_tools_dir,
+        )
+        self.assertEqual(rc_revert, 0)
+        self.assertEqual(out_revert["should_deploy"], "true")
+        self.assertEqual(out_revert["deploy_reason"], "cached-release-digest-changed")
+
+        # Duplicate B while CDN still serves stale A from run 200-1 (18:00:00Z):
+        # cache timestamp (18:05:00Z) > live timestamp (18:00:00Z) -> matches B -> skips!
+        rc_dup_b, out_dup_b = self._run_render_cli(
+            releases=[v11_b, v10],
+            output_dir=self.tmp_dir / "dist_codex_dup_b",
+            deploy_mode="auto",
+            current_release_json=out_200 / "release.json",
+            live_release_digest=digest_a,
+            live_deploy_timestamp=ts_run200,
+            deploy_timestamp=ts_next,
+            deploy_run="201-1",
+            last_deployed_state=cache_from_rerun_100,
+            trigger_tag="v1.1.0",
+            build_tools_dir=self.build_tools_dir,
+        )
+        self.assertEqual(rc_dup_b, 0)
+        self.assertEqual(out_dup_b["should_deploy"], "false")
+        self.assertEqual(out_dup_b["deploy_reason"], "unchanged-cached-release-digest")
 
 
 if __name__ == "__main__":

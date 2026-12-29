@@ -20,11 +20,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from render_site import (
     RenderError,
-    extract_deploy_run,
+    extract_deploy_timestamp,
     extract_release_content_digest,
     load_app_config,
     normalize_sha256_hex,
-    parse_deploy_run,
+    parse_deploy_timestamp,
     parse_semver_tag,
     validate_https_url,
 )
@@ -264,10 +264,10 @@ def fetch_live_site_metadata(
     timeout_seconds: int = 30,
     opener_factory: Callable[..., Any] = build_opener,
 ) -> tuple[str | None, str | None]:
-    """Fetch currently live <site_url>/ and extract release-digest and deploy-run meta tags.
+    """Fetch currently live <site_url>/ and extract release-digest and deploy-timestamp meta tags.
 
-    Returns (release_digest, deploy_run) where each value is validated or None when the live
-    page is not yet published (404), predates the meta tags, or cannot be fetched cleanly.
+    Returns (release_digest, deploy_timestamp) where each value is validated or None when the
+    live page is not yet published (404), predates the meta tags, or cannot be fetched cleanly.
     Blocked redirects and oversized responses fail closed.
     """
     base = site_url.rstrip("/")
@@ -299,10 +299,16 @@ def fetch_live_site_metadata(
                 if raw_digest is not None
                 else None
             )
-            raw_deploy_run = extract_deploy_run(html_text)
-            if raw_deploy_run is not None:
-                parse_deploy_run(raw_deploy_run, "live index.html deploy run")
-            return digest, raw_deploy_run
+            deploy_timestamp: str | None = None
+            try:
+                deploy_timestamp = extract_deploy_timestamp(html_text)
+            except RenderError as exc:
+                print(
+                    f"WARNING: Ignoring malformed live deploy timestamp ({exc}); "
+                    "falling back to live release comparison.",
+                    file=sys.stderr,
+                )
+            return digest, deploy_timestamp
     except RenderError:
         raise
     except HTTPError as exc:
@@ -354,7 +360,7 @@ def _write_github_output(github_output: Path | None, summary: dict[str, Any]) ->
         handle.write(f"assets_dir={summary['assets_dir']}\n")
         handle.write(f"current_release_json={summary['current_release_json']}\n")
         handle.write(f"live_release_digest={summary['live_release_digest']}\n")
-        handle.write(f"live_deploy_run={summary['live_deploy_run']}\n")
+        handle.write(f"live_deploy_timestamp={summary['live_deploy_timestamp']}\n")
 
 
 def stage_release_inputs(
@@ -400,7 +406,7 @@ def stage_release_inputs(
             "assets_dir": "",
             "current_release_json": "",
             "live_release_digest": "",
-            "live_deploy_run": "",
+            "live_deploy_timestamp": "",
         }
         _write_github_output(github_output, summary)
         return summary
@@ -537,18 +543,19 @@ def stage_release_inputs(
     current_release_path.unlink(missing_ok=True)
     has_live_release = fetch_live_fn(config.site_url, current_release_path)
     live_release_digest = ""
-    live_deploy_run = ""
+    live_deploy_timestamp = ""
     if has_live_release and trigger_event == "workflow_run":
         if fetch_live_digest_fn is not None:
             digest = fetch_live_digest_fn(config.site_url)
-            deploy_run = None
+            deploy_timestamp = None
         else:
-            digest, deploy_run = fetch_live_metadata_fn(config.site_url)
+            digest, deploy_timestamp = fetch_live_metadata_fn(config.site_url)
         if digest is not None:
             live_release_digest = normalize_sha256_hex(digest, "live release")
-        if deploy_run is not None:
-            parse_deploy_run(deploy_run, "live deploy run")
-            live_deploy_run = deploy_run.strip()
+        if deploy_timestamp is not None:
+            _, live_deploy_timestamp = parse_deploy_timestamp(
+                deploy_timestamp, "live deploy timestamp"
+            )
 
     summary = {
         "release_eligible": True,
@@ -562,7 +569,7 @@ def stage_release_inputs(
         "assets_dir": str(assets_dir),
         "current_release_json": str(current_release_path) if has_live_release else "",
         "live_release_digest": live_release_digest,
-        "live_deploy_run": live_deploy_run,
+        "live_deploy_timestamp": live_deploy_timestamp,
     }
     _write_github_output(github_output, summary)
     return summary
