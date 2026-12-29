@@ -19,7 +19,7 @@
   "noReleaseMessage": "The Android download and release notes will appear here after testing.",
   "apkFaqSummary": "What is an APK?",
   "apkFaqBodyNoRelease": "An APK is an Android installation file. The installer will be available after testing.",
-  "apkFaqBodyReleased": "An APK is an Android installation file. Official releases on this page are signed with the app’s release certificate and include a verified SHA-256 checksum.",
+  "apkFaqBodyReleased": "Official releases on this page are signed with the app’s release certificate and include a verified SHA-256 checksum. See “First time installing an APK?” in the download panel for setup steps.",
   "features": [
     {
       "eyebrow": "01 / Breathe",

@@ -1092,6 +1092,72 @@ class RenderSiteTests(unittest.TestCase):
         self.assertIn("--build-tools-version", workflow)
         self.assertNotIn("sort -V -r", workflow)
 
+    def test_released_download_panel_includes_collapsed_apk_install_disclosure(self) -> None:
+        apk_bytes = b"kan95-signed-apk-bytes"
+        entry, _ = build_release_fixture("v1.0.0", apk_bytes=apk_bytes)
+        self._write_release_assets("v1.0.0", apk_bytes)
+        releases_path = self._write_releases_json([entry])
+
+        render_site.render_site(
+            config_path=self.config_path,
+            template_path=self.template_path,
+            styles_path=self.styles_path,
+            privacy_dir=self.privacy_dir,
+            releases_json_path=releases_path,
+            assets_dir=self.assets_dir,
+            output_dir=self.output_dir,
+            apk_inspector=lambda _p, _bt: make_inspection(version_code=1, version_name="1.0.0"),
+        )
+
+        index_html = (self.output_dir / "index.html").read_text(encoding="utf-8")
+
+        # Native collapsed details/summary immediately below download-actions and before apk-meta.
+        actions_idx = index_html.index('<div class="download-actions">')
+        disclosure_idx = index_html.index('<details class="install-help">')
+        meta_idx = index_html.index('<dl class="apk-meta">')
+        self.assertLess(actions_idx, disclosure_idx)
+        self.assertLess(disclosure_idx, meta_idx)
+        self.assertNotIn('<details class="install-help" open', index_html)
+
+        # Exact agreed wording and subtle accessible shield icon.
+        expected_snippets = [
+            "<summary>First time installing an APK?</summary>",
+            "An APK is an Android installation file. Because this app is downloaded directly rather than through Google Play, Android may require additional permission.",
+            "<li>Download the APK and open the downloaded file.</li>",
+            "<li>If prompted, tap Settings and enable <strong>Allow from this source</strong> for your browser or file manager.</li>",
+            "<li>Return to the installer and tap Install.</li>",
+            "<strong>Your security matters</strong>",
+            "<li>Download JSBreathing only from this official website.</li>",
+            "<li>Keep Google Play Protect enabled.</li>",
+            "<li>Do not ignore malware or harmful app warnings.</li>",
+            "<li>Turn off the installation permission again once the app is installed.</li>",
+            'class="install-help-shield"',
+            'aria-hidden="true"',
+        ]
+        for snippet in expected_snippets:
+            self.assertIn(snippet, index_html)
+
+        # Footer avoids duplicating the "An APK is an Android installation file." sentence.
+        footer_html = index_html[index_html.index("<footer>") :]
+        self.assertNotIn("An APK is an Android installation file.", footer_html)
+        self.assertIn("First time installing an APK?", footer_html)
+
+    def test_prerelease_state_omits_download_panel_disclosure_and_keeps_footer_faq(self) -> None:
+        render_site.render_site(
+            config_path=self.config_path,
+            template_path=self.template_path,
+            styles_path=self.styles_path,
+            privacy_dir=self.privacy_dir,
+            releases_json_path=None,
+            assets_dir=None,
+            output_dir=self.output_dir,
+        )
+
+        index_html = (self.output_dir / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('<details class="install-help">', index_html)
+        footer_html = index_html[index_html.index("<footer>") :]
+        self.assertIn("An APK is an Android installation file.", footer_html)
+
 
 if __name__ == "__main__":
     unittest.main()

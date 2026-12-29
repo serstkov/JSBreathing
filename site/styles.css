@@ -195,6 +195,62 @@ p {
   font-size: 14px;
 }
 
+.install-help {
+  margin: 0 0 18px;
+  max-width: none;
+  font-size: 14px;
+}
+
+.install-help summary {
+  color: var(--accent);
+  font-weight: 600;
+  padding: 4px 0;
+}
+
+.install-help-body {
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.install-help-body p {
+  margin: 0 0 10px;
+  max-width: none;
+}
+
+.install-help-body ol,
+.install-help-body ul {
+  margin: 0 0 12px;
+  padding-left: 1.3rem;
+}
+
+.install-help-body ul {
+  margin-bottom: 0;
+}
+
+.install-help-body li {
+  margin: 0.35rem 0;
+}
+
+.release-card .install-help strong {
+  display: inline;
+  font-size: inherit;
+  margin-bottom: 0;
+}
+
+.install-help-security-heading {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 12px 0 6px;
+}
+
+.install-help-shield {
+  flex: none;
+  color: var(--accent);
+}
+
 .apk-meta {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
