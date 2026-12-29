@@ -6,7 +6,7 @@
     "Justas’ Breathing",
     "Interpretation"
   ],
-  "shortDescription": "Follow a voice through each breath, time your cold showers and ice baths, and see how your practice changes over time.",
+  "shortDescription": "Find your rhythm through guided breathing, cold exposure and mindful daily practice.",
   "androidMinVersion": "Android 11+",
   "minSdk": 30,
   "packageId": "com.serstkov.jsbreathing",
@@ -23,18 +23,18 @@
   "features": [
     {
       "eyebrow": "01 / Breathe",
-      "title": "Follow the cues",
-      "description": "Choose a guiding voice and background music for your breathing rounds and holds."
+      "title": "Find your rhythm",
+      "description": "Personalise your breathing pace, rounds, voice guidance and background music. Optional Christian guidance brings Bible verses into your practice."
     },
     {
       "eyebrow": "02 / Cold",
-      "title": "Time each session",
-      "description": "Keep separate records for cold showers and ice baths."
+      "title": "Embrace the cold",
+      "description": "Time your cold showers and ice baths, and track your progress over time."
     },
     {
-      "eyebrow": "03 / History",
-      "title": "Look back",
-      "description": "Review your session history and optionally sync it across devices with Google Drive."
+      "eyebrow": "03 / Progress",
+      "title": "Build consistency",
+      "description": "Explore your session history, take on weekly challenges and optionally sync your progress across devices with Google Drive."
     }
   ],
   "installSteps": [
