@@ -1158,6 +1158,38 @@ class RenderSiteTests(unittest.TestCase):
         footer_html = index_html[index_html.index("<footer>") :]
         self.assertIn("An APK is an Android installation file.", footer_html)
 
+    def test_refreshed_hero_and_feature_descriptions_render_in_three_columns(self) -> None:
+        render_site.render_site(
+            config_path=self.config_path,
+            template_path=self.template_path,
+            styles_path=self.styles_path,
+            privacy_dir=self.privacy_dir,
+            releases_json_path=None,
+            assets_dir=None,
+            output_dir=self.output_dir,
+        )
+
+        index_html = (self.output_dir / "index.html").read_text(encoding="utf-8")
+        expected_snippets = [
+            "Find your rhythm through guided breathing, cold exposure and mindful daily practice.",
+            "<small>01 / Breathe</small>",
+            "<h2>Find your rhythm</h2>",
+            "Personalise your breathing pace, rounds, voice guidance and background music. Optional Christian guidance brings Bible verses into your practice.",
+            "<small>02 / Cold</small>",
+            "<h2>Embrace the cold</h2>",
+            "Time your cold showers and ice baths, and track your progress over time.",
+            "<small>03 / Progress</small>",
+            "<h2>Build consistency</h2>",
+            "Explore your session history, take on weekly challenges and optionally sync your progress across devices with Google Drive.",
+        ]
+        for snippet in expected_snippets:
+            self.assertIn(snippet, index_html)
+
+        features_section = index_html[
+            index_html.index('<section class="features"') : index_html.index("</section>", index_html.index('<section class="features"'))
+        ]
+        self.assertEqual(features_section.count("<article>"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
