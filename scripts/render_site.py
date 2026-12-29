@@ -34,6 +34,10 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 PACKAGE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 TEMPLATE_TOKEN_RE = re.compile(r"\{\{([^{}]*)\}\}")
 CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  ([^\r\n/\\]+)$")
+RELEASE_DIGEST_META_NAME = "jsbreathing-release-digest"
+RELEASE_DIGEST_META_RE = re.compile(
+    r'<meta\s+name="jsbreathing-release-digest"\s+content="([0-9a-f]{64})"\s*/?>'
+)
 
 PINNED_BUILD_TOOLS_VERSION = "36.0.0"
 
@@ -61,6 +65,7 @@ REQUIRED_TEMPLATE_TOKENS: frozenset[str] = frozenset(
     {
         "PAGE_TITLE",
         "META_DESCRIPTION",
+        "RELEASE_CONTENT_META_HTML",
         "BRAND_SHORT",
         "ANDROID_MIN_VERSION",
         "EYEBROW",
@@ -1184,6 +1189,88 @@ def build_release_json_payload(latest: ValidatedRelease) -> dict[str, Any]:
     }
 
 
+def compute_release_content_digest(releases: Sequence[ValidatedRelease]) -> str:
+    """Compute a deterministic SHA-256 digest over all rendered public release fields."""
+    canonical = [
+        {
+            "version": rel.version,
+            "versionCode": rel.version_code,
+            "releaseDate": rel.release_date_iso,
+            "releaseNotes": rel.release_notes_plain,
+            "releaseUrl": rel.release_url,
+            "apkUrl": rel.apk_url,
+            "apkSizeBytes": rel.apk_size_bytes,
+            "checksumUrl": rel.checksum_url,
+            "sha256": rel.sha256,
+        }
+        for rel in releases
+    ]
+    encoded = json.dumps(
+        canonical,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def extract_release_content_digest(html_text: str) -> str | None:
+    """Extract the jsbreathing-release-digest meta value from rendered HTML, if present."""
+    match = RELEASE_DIGEST_META_RE.search(html_text)
+    if not match:
+        return None
+    return match.group(1)
+
+
+def evaluate_deploy_decision(
+    *,
+    deploy_mode: str,
+    latest_payload: dict[str, Any] | None,
+    candidate_digest: str | None,
+    live_release_payload: dict[str, Any] | None,
+    live_release_digest: str | None,
+    trigger_tag: str | None = None,
+) -> tuple[bool, str]:
+    """Determine whether a verified site render should be deployed to GitHub Pages.
+
+    Manual (`always`) runs always deploy so operators can recover outages or publish
+    website template/copy changes even when release metadata is unchanged.
+    Automatic (`auto`) runs only deploy when at least one verified stable release
+    exists and its rendered public release content differs from the currently live site.
+    """
+    if deploy_mode == "always":
+        return True, "manual-dispatch"
+    if deploy_mode != "auto":
+        raise RenderError(f"Unsupported deploy mode '{deploy_mode}'.")
+
+    if latest_payload is None:
+        return False, "no-stable-release"
+    if live_release_payload is None:
+        return True, "initial-release"
+
+    latest_matches_live = (
+        set(live_release_payload.keys()) == set(latest_payload.keys())
+        and all(live_release_payload.get(k) == v for k, v in latest_payload.items())
+    )
+    if not latest_matches_live:
+        return True, "latest-release-changed"
+
+    normalized_live_digest = (
+        normalize_sha256_hex(live_release_digest, "live release")
+        if live_release_digest
+        else None
+    )
+    if normalized_live_digest is not None:
+        if candidate_digest is not None and candidate_digest == normalized_live_digest:
+            return False, "unchanged-release-content"
+        return True, "release-history-changed"
+
+    # Legacy live site built before the release-content digest meta tag existed.
+    if trigger_tag and trigger_tag != latest_payload["version"]:
+        return True, "legacy-live-site-older-release-event"
+    return False, "unchanged-latest-release"
+
+
 def _render_hero_panel(config: AppConfig, latest: ValidatedRelease | None) -> str:
     if latest is None:
         title = html.escape(config.no_release_title, quote=True)
@@ -1478,12 +1565,20 @@ def render_site(
     latest = releases[0] if releases else None
     validate_against_baseline(latest, baseline)
 
+    release_content_meta_html = ""
+    if releases:
+        release_digest = compute_release_content_digest(releases)
+        release_content_meta_html = (
+            f'<meta name="{RELEASE_DIGEST_META_NAME}" content="{release_digest}">\n'
+        )
+
     hero_headline_html = "<br>".join(
         html.escape(line, quote=True) for line in config.hero_headline_lines
     )
     replacements = {
         "PAGE_TITLE": html.escape(config.app_name, quote=True),
         "META_DESCRIPTION": html.escape(config.short_description, quote=True),
+        "RELEASE_CONTENT_META_HTML": release_content_meta_html,
         "BRAND_SHORT": html.escape(config.brand_short, quote=True),
         "ANDROID_MIN_VERSION": html.escape(config.android_min_version, quote=True),
         "EYEBROW": html.escape(config.eyebrow, quote=True),
@@ -1620,6 +1715,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=Path("site/dist"),
         help="Output directory for generated static site files",
     )
+    parser.add_argument(
+        "--deploy-mode",
+        choices=("always", "auto"),
+        default="always",
+        help="Deploy decision mode: 'always' for manual/local runs, 'auto' to skip unchanged release content",
+    )
+    parser.add_argument(
+        "--live-release-digest",
+        type=str,
+        default="",
+        help="Optional SHA-256 release-content digest read from currently live index.html",
+    )
+    parser.add_argument(
+        "--trigger-tag",
+        type=str,
+        default="",
+        help="Optional release tag from triggering release event",
+    )
+    parser.add_argument(
+        "--github-output",
+        type=Path,
+        default=None,
+        help="Optional path to GitHub Actions $GITHUB_OUTPUT file",
+    )
     return parser
 
 
@@ -1627,6 +1746,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
+        raw_live_digest = args.live_release_digest.strip() or None
+        live_digest = (
+            normalize_sha256_hex(raw_live_digest, "live release")
+            if raw_live_digest is not None
+            else None
+        )
+        trigger_tag = args.trigger_tag.strip() or None
+        if trigger_tag is not None:
+            parse_semver_tag(trigger_tag)
+
         payload = render_site(
             config_path=args.config,
             template_path=args.template,
@@ -1639,9 +1768,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             build_tools_dir=args.build_tools_dir,
             build_tools_version=args.build_tools_version,
         )
+        rendered_html = (args.output_dir / "index.html").read_text(encoding="utf-8")
+        candidate_digest = extract_release_content_digest(rendered_html)
+
+        live_release_payload: dict[str, Any] | None = None
+        if args.current_release_json is not None:
+            parsed_live = json.loads(args.current_release_json.read_text(encoding="utf-8"))
+            if isinstance(parsed_live, dict):
+                live_release_payload = parsed_live
+
+        should_deploy, deploy_reason = evaluate_deploy_decision(
+            deploy_mode=args.deploy_mode,
+            latest_payload=payload,
+            candidate_digest=candidate_digest,
+            live_release_payload=live_release_payload,
+            live_release_digest=live_digest,
+            trigger_tag=trigger_tag,
+        )
     except RenderError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+
+    if args.github_output is not None:
+        with args.github_output.open("a", encoding="utf-8") as handle:
+            handle.write(f"should_deploy={'true' if should_deploy else 'false'}\n")
+            handle.write(f"deploy_reason={deploy_reason}\n")
+            handle.write(f"release_content_digest={candidate_digest or ''}\n")
 
     if payload is None:
         print(f"Rendered pre-release site (downloads disabled) into {args.output_dir}")
@@ -1650,6 +1802,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Rendered release {payload['version']} (versionCode {payload['versionCode']}) "
             f"into {args.output_dir}"
         )
+    action = "deploy" if should_deploy else "skip"
+    print(f"Deploy decision: {action} ({deploy_reason})")
     return 0
 
 
