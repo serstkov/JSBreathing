@@ -20,7 +20,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from render_site import (
     RenderError,
+    extract_deploy_timestamp,
+    extract_release_content_digest,
     load_app_config,
+    normalize_sha256_hex,
+    parse_deploy_timestamp,
     parse_semver_tag,
     validate_https_url,
 )
@@ -29,6 +33,7 @@ USER_AGENT = "JSBreathing-Pages-Builder/1.0"
 MAX_APK_BYTES = 250 * 1024 * 1024  # 250 MiB safety ceiling
 MAX_CHECKSUM_BYTES = 8 * 1024  # 8 KiB safety ceiling
 MAX_JSON_BYTES = 5 * 1024 * 1024  # 5 MiB safety ceiling
+MAX_HTML_BYTES = 5 * 1024 * 1024  # 5 MiB safety ceiling
 ALLOWED_ASSET_REDIRECT_HOSTS = frozenset(
     {
         "github.com",
@@ -216,7 +221,12 @@ def fetch_live_release_json(
     opener = opener_factory(_RestrictedRedirectHandler(frozenset({host})))
     req = Request(
         target_url,
-        headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+        headers={
+            "Accept": "application/json",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "User-Agent": USER_AGENT,
+        },
         method="GET",
     )
     try:
@@ -248,19 +258,131 @@ def fetch_live_release_json(
         ) from exc
 
 
+def fetch_live_site_metadata(
+    site_url: str,
+    *,
+    timeout_seconds: int = 30,
+    opener_factory: Callable[..., Any] = build_opener,
+) -> tuple[str | None, str | None]:
+    """Fetch currently live <site_url>/ and extract release-digest and deploy-timestamp meta tags.
+
+    Returns (release_digest, deploy_timestamp) where each value is validated or None when the
+    live page is not yet published (404), predates the meta tags, or cannot be fetched cleanly.
+    Blocked redirects and oversized responses fail closed.
+    """
+    base = site_url.rstrip("/")
+    target_url = f"{base}/"
+    parsed = urlparse(target_url)
+    host = (parsed.hostname or "").lower()
+    validate_https_url(target_url, expected_host=host, context="live index.html")
+
+    opener = opener_factory(_RestrictedRedirectHandler(frozenset({host})))
+    req = Request(
+        target_url,
+        headers={
+            "Accept": "text/html",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "User-Agent": USER_AGENT,
+        },
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=timeout_seconds) as resp:
+            raw = resp.read(MAX_HTML_BYTES + 1)
+            if len(raw) > MAX_HTML_BYTES:
+                raise RenderError("Live index.html exceeded size limit.")
+            html_text = raw.decode("utf-8")
+            raw_digest = extract_release_content_digest(html_text)
+            digest = (
+                normalize_sha256_hex(raw_digest, "live index.html release")
+                if raw_digest is not None
+                else None
+            )
+            deploy_timestamp: str | None = None
+            try:
+                deploy_timestamp = extract_deploy_timestamp(html_text)
+            except RenderError as exc:
+                print(
+                    f"WARNING: Ignoring malformed live deploy timestamp ({exc}); "
+                    "falling back to live release comparison.",
+                    file=sys.stderr,
+                )
+            return digest, deploy_timestamp
+    except RenderError:
+        raise
+    except HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code == 404:
+            return None, None
+        print(
+            f"WARNING: Fetching live index.html returned HTTP {code}; "
+            "falling back to live release.json comparison.",
+            file=sys.stderr,
+        )
+        return None, None
+    except (URLError, TimeoutError, UnicodeDecodeError) as exc:
+        print(
+            f"WARNING: Fetching live index.html failed ({exc}); "
+            "falling back to live release.json comparison.",
+            file=sys.stderr,
+        )
+        return None, None
+
+
+def fetch_live_release_digest(
+    site_url: str,
+    *,
+    timeout_seconds: int = 30,
+    opener_factory: Callable[..., Any] = build_opener,
+) -> str | None:
+    """Backward-compatible helper returning only the live jsbreathing-release-digest meta."""
+    digest, _ = fetch_live_site_metadata(
+        site_url,
+        timeout_seconds=timeout_seconds,
+        opener_factory=opener_factory,
+    )
+    return digest
+
+
+def _write_github_output(github_output: Path | None, summary: dict[str, Any]) -> None:
+    if github_output is None:
+        return
+    with github_output.open("a", encoding="utf-8") as handle:
+        handle.write(f"release_eligible={'true' if summary['release_eligible'] else 'false'}\n")
+        handle.write(f"trigger_tag={summary['trigger_tag']}\n")
+        handle.write(f"has_stable_release={'true' if summary['has_stable_release'] else 'false'}\n")
+        handle.write(f"latest_tag={summary['latest_tag']}\n")
+        handle.write(f"stable_count={summary['stable_count']}\n")
+        handle.write(f"has_live_release={'true' if summary['has_live_release'] else 'false'}\n")
+        handle.write(f"releases_json={summary['releases_json']}\n")
+        handle.write(f"assets_dir={summary['assets_dir']}\n")
+        handle.write(f"current_release_json={summary['current_release_json']}\n")
+        handle.write(f"live_release_digest={summary['live_release_digest']}\n")
+        handle.write(f"live_deploy_timestamp={summary['live_deploy_timestamp']}\n")
+
+
 def stage_release_inputs(
     *,
     config_path: Path,
     work_dir: Path,
     expected_tag: str | None = None,
+    trigger_event: str = "workflow_dispatch",
+    trigger_tag: str | None = None,
     token: str | None = None,
     github_output: Path | None = None,
     fetch_releases_fn: Callable[..., list[dict[str, Any]]] = fetch_github_releases,
     download_asset_fn: Callable[..., int] = download_verified_asset,
     fetch_live_fn: Callable[..., bool] = fetch_live_release_json,
+    fetch_live_digest_fn: Callable[..., str | None] | None = None,
+    fetch_live_metadata_fn: Callable[..., tuple[str | None, str | None]] = fetch_live_site_metadata,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Fetch releases JSON, download required assets, and fetch live release.json baseline."""
+    """Fetch releases JSON, download required assets, and fetch live release baseline."""
+    if trigger_event not in ("workflow_dispatch", "workflow_run"):
+        raise RenderError(f"Unsupported trigger event '{trigger_event}'.")
+
     config = load_app_config(config_path)
     if expected_tag:
         parse_semver_tag(expected_tag)
@@ -271,26 +393,71 @@ def stage_release_inputs(
     assets_dir.mkdir(parents=True, exist_ok=True)
     current_release_path = work_dir / "current-release.json"
 
+    def _ineligible_summary(reason: str) -> dict[str, Any]:
+        summary = {
+            "release_eligible": False,
+            "ineligible_reason": reason,
+            "trigger_tag": "",
+            "has_stable_release": False,
+            "latest_tag": "",
+            "stable_count": 0,
+            "has_live_release": False,
+            "releases_json": "",
+            "assets_dir": "",
+            "current_release_json": "",
+            "live_release_digest": "",
+            "live_deploy_timestamp": "",
+        }
+        _write_github_output(github_output, summary)
+        return summary
+
+    validated_trigger_tag: str | None = None
+    if trigger_event == "workflow_run":
+        raw_trigger = (trigger_tag or "").strip()
+        if not raw_trigger:
+            return _ineligible_summary("missing-trigger-ref")
+        try:
+            parse_semver_tag(raw_trigger)
+        except RenderError:
+            return _ineligible_summary("non-semver-trigger-ref")
+        validated_trigger_tag = raw_trigger
+
+    target_tag = expected_tag or validated_trigger_tag
     releases: list[dict[str, Any]] = []
-    max_attempts = 3 if expected_tag else 1
+    max_attempts = 3 if target_tag else 1
     for attempt in range(1, max_attempts + 1):
         releases = fetch_releases_fn(config.repository, token=token)
-        if not expected_tag:
+        if not target_tag:
             break
-        visible_tags = {
-            item.get("tag_name")
+
+        matching_entries = [
+            item
             for item in releases
-            if isinstance(item, dict)
-            and not item.get("draft", False)
-            and not item.get("prerelease", False)
-        }
-        if expected_tag in visible_tags:
+            if isinstance(item, dict) and item.get("tag_name") == target_tag
+        ]
+        for item in matching_entries:
+            draft = item.get("draft", False)
+            prerelease = item.get("prerelease", False)
+            if not isinstance(draft, bool) or not isinstance(prerelease, bool):
+                raise RenderError("Release 'draft' and 'prerelease' flags must be booleans.")
+
+        stable_matching = [
+            item
+            for item in matching_entries
+            if not item.get("draft", False) and not item.get("prerelease", False)
+        ]
+        if stable_matching:
             break
+
+        if matching_entries and trigger_event == "workflow_run" and not expected_tag:
+            # Release exists for the trigger tag, but every matching release is draft or prerelease.
+            return _ineligible_summary("draft-or-prerelease")
+
         if attempt < max_attempts:
             sleep_fn(2.0)
         else:
             raise RenderError(
-                f"Expected published release tag '{expected_tag}' was not visible in "
+                f"Expected published release tag '{target_tag}' was not visible in "
                 f"{config.repository} releases after {max_attempts} attempts."
             )
 
@@ -375,7 +542,25 @@ def stage_release_inputs(
 
     current_release_path.unlink(missing_ok=True)
     has_live_release = fetch_live_fn(config.site_url, current_release_path)
+    live_release_digest = ""
+    live_deploy_timestamp = ""
+    if has_live_release and trigger_event == "workflow_run":
+        if fetch_live_digest_fn is not None:
+            digest = fetch_live_digest_fn(config.site_url)
+            deploy_timestamp = None
+        else:
+            digest, deploy_timestamp = fetch_live_metadata_fn(config.site_url)
+        if digest is not None:
+            live_release_digest = normalize_sha256_hex(digest, "live release")
+        if deploy_timestamp is not None:
+            _, live_deploy_timestamp = parse_deploy_timestamp(
+                deploy_timestamp, "live deploy timestamp"
+            )
+
     summary = {
+        "release_eligible": True,
+        "ineligible_reason": "",
+        "trigger_tag": validated_trigger_tag or (expected_tag or ""),
         "has_stable_release": bool(stable_entries),
         "latest_tag": stable_entries[0][1]["tag_name"] if stable_entries else "",
         "stable_count": len(stable_entries),
@@ -383,18 +568,10 @@ def stage_release_inputs(
         "releases_json": str(releases_json_path),
         "assets_dir": str(assets_dir),
         "current_release_json": str(current_release_path) if has_live_release else "",
+        "live_release_digest": live_release_digest,
+        "live_deploy_timestamp": live_deploy_timestamp,
     }
-
-    if github_output is not None:
-        with github_output.open("a", encoding="utf-8") as handle:
-            handle.write(f"has_stable_release={'true' if summary['has_stable_release'] else 'false'}\n")
-            handle.write(f"latest_tag={summary['latest_tag']}\n")
-            handle.write(f"stable_count={summary['stable_count']}\n")
-            handle.write(f"has_live_release={'true' if summary['has_live_release'] else 'false'}\n")
-            handle.write(f"releases_json={summary['releases_json']}\n")
-            handle.write(f"assets_dir={summary['assets_dir']}\n")
-            handle.write(f"current_release_json={summary['current_release_json']}\n")
-
+    _write_github_output(github_output, summary)
     return summary
 
 
@@ -421,6 +598,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional release tag expected to be present (e.g. from release event)",
     )
     parser.add_argument(
+        "--trigger-event",
+        choices=("workflow_dispatch", "workflow_run"),
+        default="workflow_dispatch",
+        help="GitHub Actions event triggering this run",
+    )
+    parser.add_argument(
+        "--trigger-tag",
+        type=str,
+        default="",
+        help="Candidate release tag from workflow_run.head_branch (independently verified against Releases API)",
+    )
+    parser.add_argument(
         "--github-output",
         type=Path,
         default=None,
@@ -434,18 +623,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     token = os.environ.get("GITHUB_TOKEN") or None
     expected_tag = args.expected_tag.strip() or None
+    trigger_tag = args.trigger_tag.strip() or None
 
     try:
         summary = stage_release_inputs(
             config_path=args.config,
             work_dir=args.work_dir,
             expected_tag=expected_tag,
+            trigger_event=args.trigger_event,
+            trigger_tag=trigger_tag,
             token=token,
             github_output=args.github_output,
         )
     except RenderError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+
+    if not summary["release_eligible"]:
+        print(
+            f"Skipping automatic Pages deployment: triggering release event is ineligible "
+            f"({summary['ineligible_reason']})."
+        )
+        return 0
 
     if summary["has_stable_release"]:
         print(

@@ -34,6 +34,22 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 PACKAGE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 TEMPLATE_TOKEN_RE = re.compile(r"\{\{([^{}]*)\}\}")
 CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})  ([^\r\n/\\]+)$")
+RELEASE_DIGEST_META_NAME = "jsbreathing-release-digest"
+RELEASE_DIGEST_META_RE = re.compile(
+    r'<meta\s+name="jsbreathing-release-digest"\s+content="([0-9a-f]{64})"\s*/?>'
+)
+DEPLOY_TIMESTAMP_META_NAME = "jsbreathing-deploy-timestamp"
+DEPLOY_TIMESTAMP_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z$"
+)
+DEPLOY_TIMESTAMP_META_RE = re.compile(
+    r'<meta\s+name="jsbreathing-deploy-timestamp"\s+content="(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)"\s*/?>'
+)
+DEPLOY_RUN_META_NAME = "jsbreathing-deploy-run"
+DEPLOY_RUN_RE = re.compile(r"^([1-9][0-9]*)-([1-9][0-9]*)$")
+DEPLOY_RUN_META_RE = re.compile(
+    r'<meta\s+name="jsbreathing-deploy-run"\s+content="([1-9][0-9]*-[1-9][0-9]*)"\s*/?>'
+)
 
 PINNED_BUILD_TOOLS_VERSION = "36.0.0"
 
@@ -61,6 +77,7 @@ REQUIRED_TEMPLATE_TOKENS: frozenset[str] = frozenset(
     {
         "PAGE_TITLE",
         "META_DESCRIPTION",
+        "RELEASE_CONTENT_META_HTML",
         "BRAND_SHORT",
         "ANDROID_MIN_VERSION",
         "EYEBROW",
@@ -1184,6 +1201,218 @@ def build_release_json_payload(latest: ValidatedRelease) -> dict[str, Any]:
     }
 
 
+def compute_release_content_digest(releases: Sequence[ValidatedRelease]) -> str:
+    """Compute a deterministic SHA-256 digest over all rendered public release fields."""
+    canonical = [
+        {
+            "version": rel.version,
+            "versionCode": rel.version_code,
+            "releaseDate": rel.release_date_iso,
+            "releaseNotes": rel.release_notes_plain,
+            "releaseUrl": rel.release_url,
+            "apkUrl": rel.apk_url,
+            "apkSizeBytes": rel.apk_size_bytes,
+            "checksumUrl": rel.checksum_url,
+            "sha256": rel.sha256,
+        }
+        for rel in releases
+    ]
+    encoded = json.dumps(
+        canonical,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def parse_deploy_run(raw: str, context: str = "deploy run") -> tuple[int, int]:
+    """Parse a strictly formatted '<run_id>-<run_attempt>' deployment identifier (identification only)."""
+    match = DEPLOY_RUN_RE.match(raw.strip())
+    if not match:
+        raise RenderError(
+            f"Invalid {context} '{raw}'; expected '<run_id>-<run_attempt>' with positive integers."
+        )
+    return int(match.group(1)), int(match.group(2))
+
+
+def parse_deploy_timestamp(raw: str, context: str = "deploy timestamp") -> tuple[dt.datetime, str]:
+    """Parse a strict UTC ISO-8601 deployment timestamp and return (utc_datetime, canonical_str)."""
+    text = raw.strip()
+    match = DEPLOY_TIMESTAMP_RE.match(text)
+    if not match:
+        raise RenderError(
+            f"Invalid {context} '{raw}'; expected UTC ISO-8601 'YYYY-MM-DDTHH:MM:SS[.ffffff]Z'."
+        )
+    base_part, frac_part = match.group(1), match.group(2)
+    micros = int((frac_part or "").ljust(6, "0"))
+    try:
+        parsed = dt.datetime.strptime(base_part, "%Y-%m-%dT%H:%M:%S").replace(
+            microsecond=micros,
+            tzinfo=dt.timezone.utc,
+        )
+    except ValueError as exc:
+        raise RenderError(f"Invalid {context} '{raw}': {exc}") from exc
+    canonical = parsed.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return parsed, canonical
+
+
+def extract_release_content_digest(html_text: str) -> str | None:
+    """Extract the jsbreathing-release-digest meta value from rendered HTML, if present."""
+    match = RELEASE_DIGEST_META_RE.search(html_text)
+    if not match:
+        return None
+    return match.group(1)
+
+
+def extract_deploy_timestamp(html_text: str) -> str | None:
+    """Extract the jsbreathing-deploy-timestamp meta value from rendered HTML, if present."""
+    match = DEPLOY_TIMESTAMP_META_RE.search(html_text)
+    if not match:
+        return None
+    _, canonical = parse_deploy_timestamp(match.group(1), "HTML deploy timestamp")
+    return canonical
+
+
+def extract_deploy_run(html_text: str) -> str | None:
+    """Extract the jsbreathing-deploy-run meta value from rendered HTML, if present."""
+    match = DEPLOY_RUN_META_RE.search(html_text)
+    if not match:
+        return None
+    return match.group(1)
+
+
+def load_last_deployed_state(path: Path) -> tuple[str, str, str | None] | None:
+    """Load and strictly validate an advisory cached post-deploy marker.
+
+    Returns (release_content_digest, canonical_deploy_timestamp, deploy_run_or_none)
+    or None if missing or malformed (never executing or trusting invalid cache content;
+    caller falls back to live site checks).
+    """
+    if not path.is_file():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+        if len(raw_bytes) > 4096:
+            raise RenderError("Cached last-deployed marker exceeded 4096 bytes.")
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise RenderError("Cached last-deployed marker must be a JSON object.")
+        raw_digest = parsed.get("releaseContentDigest")
+        if not isinstance(raw_digest, str) or not raw_digest.strip():
+            raise RenderError("Cached last-deployed marker is missing releaseContentDigest.")
+        raw_ts = parsed.get("deployTimestamp")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            raise RenderError("Cached last-deployed marker is missing deployTimestamp.")
+        digest = normalize_sha256_hex(raw_digest, "cached last-deployed release")
+        _, canonical_ts = parse_deploy_timestamp(raw_ts, "cached deployTimestamp")
+
+        deploy_run: str | None = None
+        raw_run = parsed.get("deployRun")
+        if raw_run is not None:
+            if not isinstance(raw_run, str) or not raw_run.strip():
+                raise RenderError("Cached last-deployed marker has invalid deployRun.")
+            parse_deploy_run(raw_run, "cached deployRun")
+            deploy_run = raw_run.strip()
+        return digest, canonical_ts, deploy_run
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RenderError) as exc:
+        print(
+            f"WARNING: Ignoring invalid cached last-deployed state '{path}' ({exc}); "
+            "falling back to live site comparison.",
+            file=sys.stderr,
+        )
+        return None
+
+
+def evaluate_deploy_decision(
+    *,
+    deploy_mode: str,
+    latest_payload: dict[str, Any] | None,
+    candidate_digest: str | None,
+    live_release_payload: dict[str, Any] | None,
+    live_release_digest: str | None,
+    trigger_tag: str | None = None,
+    live_deploy_timestamp: str | None = None,
+    last_deployed_digest: str | None = None,
+    last_deployed_timestamp: str | None = None,
+) -> tuple[bool, str]:
+    """Determine whether a verified site render should be deployed to GitHub Pages.
+
+    Manual (`always`) runs always deploy so operators can recover outages or publish
+    website template/copy changes even when release metadata is unchanged.
+    Automatic (`auto`) runs only deploy when at least one verified stable release
+    exists and its rendered public release content differs from confirmed live state.
+    Cached post-deploy state is strictly advisory: it is only consulted when its UTC
+    `deployTimestamp` is strictly newer than the live site's `jsbreathing-deploy-timestamp`
+    (indicating a stale CDN response, even after rerunning an older GitHub Actions run ID)
+    or when live CDN still returns 404 right after an initial deployment. When confirmed
+    live state is at the same or newer timestamp (for example after a failed cache save,
+    equal/ambiguous timestamps, or legacy live pages without a timestamp), confirmed live
+    content always wins.
+    """
+    if deploy_mode == "always":
+        return True, "manual-dispatch"
+    if deploy_mode != "auto":
+        raise RenderError(f"Unsupported deploy mode '{deploy_mode}'.")
+
+    if latest_payload is None:
+        return False, "no-stable-release"
+
+    parsed_live_ts = (
+        parse_deploy_timestamp(live_deploy_timestamp, "live deploy timestamp")[0]
+        if live_deploy_timestamp
+        else None
+    )
+    normalized_cached_digest = (
+        normalize_sha256_hex(last_deployed_digest, "cached last-deployed release")
+        if last_deployed_digest
+        else None
+    )
+    parsed_cached_ts = (
+        parse_deploy_timestamp(last_deployed_timestamp, "cached deploy timestamp")[0]
+        if last_deployed_timestamp
+        else None
+    )
+
+    cache_strictly_newer_than_live = (
+        normalized_cached_digest is not None
+        and parsed_cached_ts is not None
+        and (
+            (parsed_live_ts is not None and parsed_cached_ts > parsed_live_ts)
+            or (live_release_payload is None and parsed_live_ts is None)
+        )
+    )
+    if cache_strictly_newer_than_live:
+        if candidate_digest is not None and candidate_digest == normalized_cached_digest:
+            return False, "unchanged-cached-release-digest"
+        return True, "cached-release-digest-changed"
+
+    if live_release_payload is None:
+        return True, "initial-release"
+
+    latest_matches_live = (
+        set(live_release_payload.keys()) == set(latest_payload.keys())
+        and all(live_release_payload.get(k) == v for k, v in latest_payload.items())
+    )
+    if not latest_matches_live:
+        return True, "latest-release-changed"
+
+    normalized_live_digest = (
+        normalize_sha256_hex(live_release_digest, "live release")
+        if live_release_digest
+        else None
+    )
+    if normalized_live_digest is not None:
+        if candidate_digest is not None and candidate_digest == normalized_live_digest:
+            return False, "unchanged-release-content"
+        return True, "release-history-changed"
+
+    # Legacy live site built before the release-content digest meta tag existed.
+    if trigger_tag and trigger_tag != latest_payload["version"]:
+        return True, "legacy-live-site-older-release-event"
+    return False, "unchanged-latest-release"
+
+
 def _render_hero_panel(config: AppConfig, latest: ValidatedRelease | None) -> str:
     if latest is None:
         title = html.escape(config.no_release_title, quote=True)
@@ -1445,10 +1674,21 @@ def render_site(
     current_release_json_path: Path | None = None,
     build_tools_dir: Path | None = None,
     build_tools_version: str | None = None,
+    deploy_timestamp: str | None = None,
+    deploy_run: str | None = None,
     apk_inspector: ApkInspector = inspect_apk_with_build_tools,
 ) -> dict[str, Any] | None:
     """Render the static website into output_dir and return release.json payload (or None)."""
     config = load_app_config(config_path)
+    normalized_deploy_timestamp: str | None = None
+    if deploy_timestamp:
+        _, normalized_deploy_timestamp = parse_deploy_timestamp(
+            deploy_timestamp, "deploy timestamp"
+        )
+    normalized_deploy_run: str | None = None
+    if deploy_run:
+        parse_deploy_run(deploy_run, "deploy run")
+        normalized_deploy_run = deploy_run.strip()
 
     if not template_path.is_file():
         raise RenderError(f"Template file not found: {template_path}")
@@ -1478,12 +1718,29 @@ def render_site(
     latest = releases[0] if releases else None
     validate_against_baseline(latest, baseline)
 
+    meta_lines: list[str] = []
+    if releases:
+        release_digest = compute_release_content_digest(releases)
+        meta_lines.append(
+            f'<meta name="{RELEASE_DIGEST_META_NAME}" content="{release_digest}">'
+        )
+        if normalized_deploy_timestamp is not None:
+            meta_lines.append(
+                f'<meta name="{DEPLOY_TIMESTAMP_META_NAME}" content="{normalized_deploy_timestamp}">'
+            )
+        if normalized_deploy_run is not None:
+            meta_lines.append(
+                f'<meta name="{DEPLOY_RUN_META_NAME}" content="{normalized_deploy_run}">'
+            )
+    release_content_meta_html = "".join(f"{line}\n" for line in meta_lines)
+
     hero_headline_html = "<br>".join(
         html.escape(line, quote=True) for line in config.hero_headline_lines
     )
     replacements = {
         "PAGE_TITLE": html.escape(config.app_name, quote=True),
         "META_DESCRIPTION": html.escape(config.short_description, quote=True),
+        "RELEASE_CONTENT_META_HTML": release_content_meta_html,
         "BRAND_SHORT": html.escape(config.brand_short, quote=True),
         "ANDROID_MIN_VERSION": html.escape(config.android_min_version, quote=True),
         "EYEBROW": html.escape(config.eyebrow, quote=True),
@@ -1620,6 +1877,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=Path("site/dist"),
         help="Output directory for generated static site files",
     )
+    parser.add_argument(
+        "--deploy-mode",
+        choices=("always", "auto"),
+        default="always",
+        help="Deploy decision mode: 'always' for manual/local runs, 'auto' to skip unchanged release content",
+    )
+    parser.add_argument(
+        "--live-release-digest",
+        type=str,
+        default="",
+        help="Optional SHA-256 release-content digest read from currently live index.html",
+    )
+    parser.add_argument(
+        "--live-deploy-timestamp",
+        type=str,
+        default="",
+        help="Optional UTC ISO-8601 deployment timestamp read from currently live index.html",
+    )
+    parser.add_argument(
+        "--deploy-timestamp",
+        type=str,
+        default="",
+        help="Optional fresh UTC ISO-8601 timestamp for the current serialized render attempt",
+    )
+    parser.add_argument(
+        "--deploy-run",
+        type=str,
+        default="",
+        help="Optional '<run_id>-<run_attempt>' identifier for the current GitHub Actions run (identification only)",
+    )
+    parser.add_argument(
+        "--last-deployed-state",
+        type=Path,
+        default=None,
+        help="Optional path to advisory cached JSON marker recording releaseContentDigest, deployTimestamp, and deployRun",
+    )
+    parser.add_argument(
+        "--trigger-tag",
+        type=str,
+        default="",
+        help="Optional release tag from triggering release event",
+    )
+    parser.add_argument(
+        "--github-output",
+        type=Path,
+        default=None,
+        help="Optional path to GitHub Actions $GITHUB_OUTPUT file",
+    )
     return parser
 
 
@@ -1627,6 +1932,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
+        raw_live_digest = args.live_release_digest.strip() or None
+        live_digest = (
+            normalize_sha256_hex(raw_live_digest, "live release")
+            if raw_live_digest is not None
+            else None
+        )
+        raw_live_ts = args.live_deploy_timestamp.strip() or None
+        live_deploy_timestamp = (
+            parse_deploy_timestamp(raw_live_ts, "live deploy timestamp")[1]
+            if raw_live_ts is not None
+            else None
+        )
+        raw_deploy_ts = args.deploy_timestamp.strip() or None
+        deploy_timestamp = (
+            parse_deploy_timestamp(raw_deploy_ts, "deploy timestamp")[1]
+            if raw_deploy_ts is not None
+            else None
+        )
+        deploy_run = args.deploy_run.strip() or None
+        if deploy_run is not None:
+            parse_deploy_run(deploy_run, "deploy run")
+        trigger_tag = args.trigger_tag.strip() or None
+        if trigger_tag is not None:
+            parse_semver_tag(trigger_tag)
+
         payload = render_site(
             config_path=args.config,
             template_path=args.template,
@@ -1638,10 +1968,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             current_release_json_path=args.current_release_json,
             build_tools_dir=args.build_tools_dir,
             build_tools_version=args.build_tools_version,
+            deploy_timestamp=deploy_timestamp,
+            deploy_run=deploy_run,
+        )
+        rendered_html = (args.output_dir / "index.html").read_text(encoding="utf-8")
+        candidate_digest = extract_release_content_digest(rendered_html)
+        rendered_deploy_timestamp = extract_deploy_timestamp(rendered_html)
+
+        live_release_payload: dict[str, Any] | None = None
+        if args.current_release_json is not None:
+            parsed_live = json.loads(args.current_release_json.read_text(encoding="utf-8"))
+            if isinstance(parsed_live, dict):
+                live_release_payload = parsed_live
+
+        cached_state = (
+            load_last_deployed_state(args.last_deployed_state)
+            if args.last_deployed_state is not None
+            else None
+        )
+        last_deployed_digest = cached_state[0] if cached_state is not None else None
+        last_deployed_timestamp = cached_state[1] if cached_state is not None else None
+
+        should_deploy, deploy_reason = evaluate_deploy_decision(
+            deploy_mode=args.deploy_mode,
+            latest_payload=payload,
+            candidate_digest=candidate_digest,
+            live_release_payload=live_release_payload,
+            live_release_digest=live_digest,
+            trigger_tag=trigger_tag,
+            live_deploy_timestamp=live_deploy_timestamp,
+            last_deployed_digest=last_deployed_digest,
+            last_deployed_timestamp=last_deployed_timestamp,
         )
     except RenderError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+
+    if args.github_output is not None:
+        with args.github_output.open("a", encoding="utf-8") as handle:
+            handle.write(f"should_deploy={'true' if should_deploy else 'false'}\n")
+            handle.write(f"deploy_reason={deploy_reason}\n")
+            handle.write(f"release_content_digest={candidate_digest or ''}\n")
+            handle.write(f"deploy_timestamp={rendered_deploy_timestamp or ''}\n")
 
     if payload is None:
         print(f"Rendered pre-release site (downloads disabled) into {args.output_dir}")
@@ -1650,6 +2018,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Rendered release {payload['version']} (versionCode {payload['versionCode']}) "
             f"into {args.output_dir}"
         )
+    action = "deploy" if should_deploy else "skip"
+    print(f"Deploy decision: {action} ({deploy_reason})")
     return 0
 
 

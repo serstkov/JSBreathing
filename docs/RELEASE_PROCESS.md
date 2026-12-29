@@ -20,13 +20,27 @@ Merging a pull request or pushing a tag alone **never** publishes a release or u
 1. **Pre-release state**: Before the first verified stable release is published, the site stays in a pre-release state with downloads disabled, no `release.json` file, and the privacy policy live at `/privacy/`.
 2. **GitHub Pages source**:
    - In GitHub repository settings (**Settings → Pages → Build and deployment**), switch **Source** from **Deploy from a branch** to **GitHub Actions** when ready to activate automated Pages deployments.
-   - Ensure the `github-pages` environment permits deployments from `main` (and release workflows).
+   - Keep the `github-pages` environment restricted to `main` only (zero tags). Do not weaken environment branch/tag protections to allow release tags.
 3. **Workflow permissions & separation**:
-   - `.github/workflows/pages.yml` triggers on `release` types `published` and `edited` (omitting `released`, which GitHub emits alongside `published` for non-prerelease releases and would queue a duplicate run) plus manual `workflow_dispatch`.
+   - Release detection and Pages deployment are intentionally split across two workflows so automatic deployments always execute and deploy from trusted `refs/heads/main`:
+     - `.github/workflows/release-pages-trigger.yml` (`Detect Release for Pages`) listens to `release` types `published` and `edited`, holds `permissions: {}` (no checkout, no secrets, no artifacts), skips drafts and prereleases, validates strict `vX.Y.Z` tag format, and coalesces concurrent events for the same release with `concurrency: group: pages-release-trigger-${{ github.event.release.id }}` and `cancel-in-progress: true`.
+     - `.github/workflows/pages.yml` (`Deploy GitHub Pages`) triggers on `workflow_run` (`workflows: ["Detect Release for Pages"]`, `types: [completed]`) plus manual `workflow_dispatch`, always running on trusted `refs/heads/main`.
+   - `pages.yml` validates repository, `refs/heads/main`, triggering workflow name and file path, triggering repository and head repository, `event == 'release'`, and `conclusion == 'success'` before running `build`. It never downloads or executes artifacts or code from the triggering workflow; instead, it independently queries the GitHub Releases API and verifies published stable releases, APK checksum/signature/metadata, and live `release.json` from trusted `main`.
    - `.github/workflows/pages.yml` keeps top-level `permissions: {}`.
    - The `build` job uses `contents: read` only.
    - Only the `deploy` job holds `pages: write` and `id-token: write`.
-   - Deployments are serialized with `concurrency: group: pages` and `cancel-in-progress: false`.
+   - Deployments are serialized on `group: pages` with `cancel-in-progress: false` and `queue: max` (up to 100 FIFO pending runs). Ineligible, cancelled, failed, or non-`v*` `workflow_run` events are routed into unique per-run groups (`pages-ignored-<run_id>`) so they can never enter the `pages` queue or displace pending legitimate deployments.
+4. **Duplicate event prevention & known limitations**:
+   - **Concurrent event coalescing**: Publishing a draft release in the GitHub UI can emit both `release: edited` and `release: published` within the same second. Per-release concurrency (`cancel-in-progress: true`) in `release-pages-trigger.yml` cancels the earlier in-flight trigger run (`conclusion: cancelled`), which `pages.yml` isolates into `pages-ignored-<run_id>` and skips.
+   - **Post-deploy advisory digest marker + live content deduplication**: Each serialized GitHub Actions render generates one fresh UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) and embeds `<meta name="jsbreathing-release-digest">` (canonical SHA-256 over all verified stable releases, excluding site copy/CSS), `<meta name="jsbreathing-deploy-timestamp">`, and `<meta name="jsbreathing-deploy-run">` (`<run_id>-<run_attempt>`, retained for identification only). After `deploy-pages` succeeds on `refs/heads/main`, `pages.yml` saves the exact same `releaseContentDigest`, `deployTimestamp`, and `deployRun` in GitHub Actions' built-in cache (`pages-last-deployed-v2-<run_id>-<attempt>`, requiring no additional permissions or external storage). Subsequent serialized `workflow_run` runs treat that cached marker as **strictly advisory**:
+     - If the cached `deployTimestamp` is strictly newer than the live page's `jsbreathing-deploy-timestamp` (or live CDN still returns 404 right after an initial release), the live CDN is behind the last confirmed deploy—even when an older workflow run ID was rerun later—so candidate content is compared against the cached digest (preventing sequential duplicates while still deploying genuine edits and immediate reverts).
+     - If the live page's `jsbreathing-deploy-timestamp` is equal to or newer than the cached `deployTimestamp` (for example after a failed cache save or equal/ambiguous timestamps), or on cache miss/eviction/malformed markers/legacy live pages without `jsbreathing-deploy-timestamp`, the cached marker is ignored and confirmed live `release.json` + live `<meta name="jsbreathing-release-digest">` always win.
+   - **Unavoidable limitations**:
+     - GitHub Actions Cache is best-effort (evicted after 7 days of inactivity and subject to rare transient availability/indexing delays; `continue-on-error: true` ensures cache errors never block a deployment). If a cache save or restore fails (or during the one-time transition from a pre-migration live page without `jsbreathing-deploy-timestamp`) while Fastly CDN is briefly stale, a sequential duplicate run fails safe toward correct website content by performing a harmless idempotent redeploy.
+     - Chronological ordering uses UTC wall-clock timestamps generated on GitHub-hosted NTP-synchronized runners; serialized deployments are separated by runner setup and verification time, so severe backward clock skew across runners exceeding a full deployment duration would be required to misorder markers.
+     - In the narrow compound edge case where a deployment succeeds, its cache save fails, Fastly CDN is still serving the *previous* run's stale page, *and* the owner immediately reverts back to that previous content before CDN refreshes, both live CDN and the stale cache still report the previous deployment; recover anytime with manual `workflow_dispatch` from `main`.
+     - GitHub Actions runs `on: release` workflows from the release tag's commit rather than `main`. Editing historical releases tagged before `release-pages-trigger.yml` existed on `main` (such as `v1.0.0` or `v1.1.0`) will still invoke the historical workflow on that tag; run manual `workflow_dispatch` from `main` after editing pre-migration release notes.
+     - When a prerelease using a `v`-prefixed tag triggers `release-pages-trigger.yml`, its skipped job still causes GitHub Actions to report `workflow_run.conclusion == 'success'`; `pages.yml` queues it safely without displacing pending runs (`queue: max`), independently verifies release eligibility against the GitHub Releases API, and exits cleanly without deploying. Draft edits targeting `main` are isolated immediately via `startsWith(..., 'v')` and skip `build` without allocating a runner.
 
 ## Release Asset & Metadata Contract
 
@@ -133,6 +147,7 @@ If a Pages deployment fails due to a transient GitHub Pages or network outage—
 4. Optionally enter a short reason (for example `recover-pages-deploy`), then click **Run workflow**.
 
 What manual redeploy does:
+- Runs `Deploy GitHub Pages` directly on `refs/heads/main` with `--deploy-mode always` (bypassing automatic release-content deduplication so intentional website template, copy, or CSS updates deploy even when release metadata is unchanged).
 - Fetches existing published stable releases and their `.sha256` / latest `.apk` assets directly from `serstkov/JSBreathing` Releases.
 - Re-verifies APK size, SHA-256 checksum, `aapt2` metadata, and `apksigner` certificate.
 - Checks the live `release.json` to prevent downgrades and confirm identical APK bytes for the same version.
@@ -142,7 +157,9 @@ What manual redeploy does:
 
 If a typo needs to be corrected in published release notes:
 1. Edit the published GitHub Release description directly (do not replace APK or `.sha256` assets).
-2. Saving the edit triggers `Deploy GitHub Pages` (`release: edited`), which re-verifies the existing assets against live `release.json` (confirming identical `versionCode`, size, and SHA-256) and updates the rendered page and `release.json` notes cleanly.
+2. For releases tagged on commits that include `.github/workflows/release-pages-trigger.yml`, saving the edit triggers `Detect Release for Pages` (`release: edited`), which in turn triggers `Deploy GitHub Pages` on trusted `main`. The workflow re-verifies existing assets against live `release.json` (confirming identical `versionCode`, size, and SHA-256), detects the release-note change (whether on the latest release or an older release in history), and deploys the updated website and `release.json`.
+3. Saving a release edit without changing any public release content is detected as unchanged and skips redundant Pages deployment.
+4. If editing notes on a historical release tagged before `release-pages-trigger.yml` existed (for example `v1.0.0` or `v1.1.0`), follow up with a manual **Actions → Deploy GitHub Pages → Run workflow** from `Branch: main`.
 
 ### Recovering from a Bad Draft or Incomplete Release
 

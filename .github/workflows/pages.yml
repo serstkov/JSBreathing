@@ -1,10 +1,9 @@
 name: Deploy GitHub Pages
 
 on:
-  release:
-    # Publishing a stable release emits both `published` and `released`; keep only
-    # `published` and `edited` so each publication triggers a single Pages deployment.
-    types: [published, edited]
+  workflow_run:
+    workflows: ["Detect Release for Pages"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       reason:
@@ -16,22 +15,59 @@ on:
 permissions: {}
 
 concurrency:
-  group: pages
+  # Isolate ineligible/cancelled workflow_run events into unique per-run groups so they
+  # never enter the `pages` queue or displace pending legitimate deployments, and use
+  # `queue: max` so multiple legitimate/manual runs queue safely in FIFO order.
+  group: >-
+    ${{
+      (
+        github.repository == 'serstkov/JSBreathing' &&
+        github.ref == 'refs/heads/main' &&
+        (
+          github.event_name == 'workflow_dispatch' ||
+          (
+            github.event_name == 'workflow_run' &&
+            github.event.workflow_run.name == 'Detect Release for Pages' &&
+            github.event.workflow_run.path == '.github/workflows/release-pages-trigger.yml' &&
+            github.event.workflow_run.repository.full_name == 'serstkov/JSBreathing' &&
+            github.event.workflow_run.head_repository.full_name == 'serstkov/JSBreathing' &&
+            github.event.workflow_run.event == 'release' &&
+            github.event.workflow_run.conclusion == 'success' &&
+            startsWith(github.event.workflow_run.head_branch, 'v')
+          )
+        )
+      ) && 'pages' || format('pages-ignored-{0}', github.run_id)
+    }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
     name: Verify published release assets and render site
     if: >-
       github.repository == 'serstkov/JSBreathing' &&
+      github.ref == 'refs/heads/main' &&
       (
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease)
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.name == 'Detect Release for Pages' &&
+          github.event.workflow_run.path == '.github/workflows/release-pages-trigger.yml' &&
+          github.event.workflow_run.repository.full_name == 'serstkov/JSBreathing' &&
+          github.event.workflow_run.head_repository.full_name == 'serstkov/JSBreathing' &&
+          github.event.workflow_run.event == 'release' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          startsWith(github.event.workflow_run.head_branch, 'v')
+        )
       )
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      should_deploy: ${{ (steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.should_deploy == 'true') && 'true' || 'false' }}
+      release_content_digest: ${{ steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.release_content_digest || '' }}
+      deploy_timestamp: ${{ steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.deploy_timestamp || '' }}
     steps:
       - name: Checkout trusted main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,22 +90,24 @@ jobs:
         id: fetch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EXPECTED_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+          TRIGGER_EVENT: ${{ github.event_name }}
+          TRIGGER_TAG: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || '' }}
         run: |
           set -euo pipefail
           WORK_DIR="${RUNNER_TEMP}/pages-release-inputs"
-          rm -rf "$WORK_DIR"
+          rm -rf "$WORK_DIR" "${RUNNER_TEMP}/pages-last-deployed-digest.json"
           mkdir -p "$WORK_DIR"
 
           python3 scripts/fetch_releases.py \
             --config site/app-config.json \
             --work-dir "$WORK_DIR" \
-            --expected-tag "$EXPECTED_TAG" \
+            --trigger-event "$TRIGGER_EVENT" \
+            --trigger-tag="$TRIGGER_TAG" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Ensure pinned Android SDK build-tools 36.0.0 are ready
         id: build_tools
-        if: steps.fetch.outputs.has_stable_release == 'true'
+        if: steps.fetch.outputs.release_eligible == 'true' && steps.fetch.outputs.has_stable_release == 'true'
         env:
           ANDROID_BUILD_TOOLS_VERSION: "36.0.0"
         run: |
@@ -106,17 +144,35 @@ jobs:
           echo "build_tools_dir=${BUILD_TOOLS_DIR}" >> "$GITHUB_OUTPUT"
           echo "build_tools_version=${ANDROID_BUILD_TOOLS_VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Restore last deployed release digest marker
+        if: github.event_name == 'workflow_run' && steps.fetch.outputs.release_eligible == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pages-last-deployed-digest.json
+          key: pages-last-deployed-v2-restore-only
+          restore-keys: |
+            pages-last-deployed-v2-
+
       - name: Render verified static site
+        id: render
+        if: steps.fetch.outputs.release_eligible == 'true'
         env:
+          DEPLOY_MODE: ${{ github.event_name == 'workflow_run' && 'auto' || 'always' }}
+          DEPLOY_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+          TRIGGER_TAG: ${{ steps.fetch.outputs.trigger_tag }}
           HAS_STABLE_RELEASE: ${{ steps.fetch.outputs.has_stable_release }}
           HAS_LIVE_RELEASE: ${{ steps.fetch.outputs.has_live_release }}
           RELEASES_JSON: ${{ steps.fetch.outputs.releases_json }}
           ASSETS_DIR: ${{ steps.fetch.outputs.assets_dir }}
           CURRENT_RELEASE_JSON: ${{ steps.fetch.outputs.current_release_json }}
+          LIVE_RELEASE_DIGEST: ${{ steps.fetch.outputs.live_release_digest }}
+          LIVE_DEPLOY_TIMESTAMP: ${{ steps.fetch.outputs.live_deploy_timestamp }}
           BUILD_TOOLS_DIR: ${{ steps.build_tools.outputs.build_tools_dir }}
           BUILD_TOOLS_VERSION: ${{ steps.build_tools.outputs.build_tools_version }}
         run: |
           set -euo pipefail
+          DEPLOY_TIMESTAMP="$(python3 -c 'import datetime as dt; print(dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))')"
           args=(
             --config site/app-config.json
             --template site/index.template.html
@@ -125,9 +181,26 @@ jobs:
             --releases-json "$RELEASES_JSON"
             --assets-dir "$ASSETS_DIR"
             --output-dir site/dist
+            --deploy-mode "$DEPLOY_MODE"
+            --deploy-timestamp "$DEPLOY_TIMESTAMP"
+            --deploy-run "$DEPLOY_RUN"
+            --github-output "$GITHUB_OUTPUT"
           )
+          if [ -n "$TRIGGER_TAG" ]; then
+            args+=(--trigger-tag="$TRIGGER_TAG")
+          fi
           if [ "$HAS_LIVE_RELEASE" = "true" ] && [ -n "$CURRENT_RELEASE_JSON" ]; then
             args+=(--current-release-json "$CURRENT_RELEASE_JSON")
+          fi
+          if [ -n "$LIVE_RELEASE_DIGEST" ]; then
+            args+=(--live-release-digest "$LIVE_RELEASE_DIGEST")
+          fi
+          if [ -n "$LIVE_DEPLOY_TIMESTAMP" ]; then
+            args+=(--live-deploy-timestamp "$LIVE_DEPLOY_TIMESTAMP")
+          fi
+          LAST_DEPLOYED_MARKER="${RUNNER_TEMP}/pages-last-deployed-digest.json"
+          if [ -f "$LAST_DEPLOYED_MARKER" ]; then
+            args+=(--last-deployed-state "$LAST_DEPLOYED_MARKER")
           fi
           if [ "$HAS_STABLE_RELEASE" = "true" ] && [ -n "$BUILD_TOOLS_DIR" ]; then
             args+=(--build-tools-dir "$BUILD_TOOLS_DIR" --build-tools-version "$BUILD_TOOLS_VERSION")
@@ -135,6 +208,7 @@ jobs:
           python3 scripts/render_site.py "${args[@]}"
 
       - name: Verify staged site outputs
+        if: steps.fetch.outputs.release_eligible == 'true'
         env:
           HAS_STABLE_RELEASE: ${{ steps.fetch.outputs.has_stable_release }}
         run: |
@@ -169,6 +243,7 @@ jobs:
           fi
 
       - name: Upload GitHub Pages artifact
+        if: steps.fetch.outputs.release_eligible == 'true' && steps.render.outputs.should_deploy == 'true'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site/dist
@@ -176,7 +251,7 @@ jobs:
   deploy:
     name: Deploy site to GitHub Pages
     needs: build
-    if: needs.build.result == 'success'
+    if: needs.build.result == 'success' && needs.build.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -189,3 +264,33 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+      - name: Write deployed release digest marker
+        if: needs.build.outputs.release_content_digest != '' && needs.build.outputs.deploy_timestamp != ''
+        env:
+          RELEASE_CONTENT_DIGEST: ${{ needs.build.outputs.release_content_digest }}
+          DEPLOY_TIMESTAMP: ${{ needs.build.outputs.deploy_timestamp }}
+          DEPLOY_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_CONTENT_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Invalid release_content_digest format." >&2
+            exit 1
+          fi
+          if [[ ! "$DEPLOY_TIMESTAMP" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$ ]]; then
+            echo "ERROR: Invalid deploy_timestamp format." >&2
+            exit 1
+          fi
+          if [[ ! "$DEPLOY_RUN" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]; then
+            echo "ERROR: Invalid deploy_run format." >&2
+            exit 1
+          fi
+          printf '{"releaseContentDigest":"%s","deployTimestamp":"%s","deployRun":"%s"}\n' "$RELEASE_CONTENT_DIGEST" "$DEPLOY_TIMESTAMP" "$DEPLOY_RUN" > "${RUNNER_TEMP}/pages-last-deployed-digest.json"
+
+      - name: Record last deployed release digest
+        if: needs.build.outputs.release_content_digest != '' && needs.build.outputs.deploy_timestamp != ''
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pages-last-deployed-digest.json
+          key: pages-last-deployed-v2-${{ github.run_id }}-${{ github.run_attempt }}
