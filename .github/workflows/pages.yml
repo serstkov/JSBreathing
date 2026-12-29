@@ -158,6 +158,7 @@ jobs:
         if: steps.fetch.outputs.release_eligible == 'true'
         env:
           DEPLOY_MODE: ${{ github.event_name == 'workflow_run' && 'auto' || 'always' }}
+          DEPLOY_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
           TRIGGER_TAG: ${{ steps.fetch.outputs.trigger_tag }}
           HAS_STABLE_RELEASE: ${{ steps.fetch.outputs.has_stable_release }}
           HAS_LIVE_RELEASE: ${{ steps.fetch.outputs.has_live_release }}
@@ -165,6 +166,7 @@ jobs:
           ASSETS_DIR: ${{ steps.fetch.outputs.assets_dir }}
           CURRENT_RELEASE_JSON: ${{ steps.fetch.outputs.current_release_json }}
           LIVE_RELEASE_DIGEST: ${{ steps.fetch.outputs.live_release_digest }}
+          LIVE_DEPLOY_RUN: ${{ steps.fetch.outputs.live_deploy_run }}
           BUILD_TOOLS_DIR: ${{ steps.build_tools.outputs.build_tools_dir }}
           BUILD_TOOLS_VERSION: ${{ steps.build_tools.outputs.build_tools_version }}
         run: |
@@ -178,6 +180,7 @@ jobs:
             --assets-dir "$ASSETS_DIR"
             --output-dir site/dist
             --deploy-mode "$DEPLOY_MODE"
+            --deploy-run "$DEPLOY_RUN"
             --github-output "$GITHUB_OUTPUT"
           )
           if [ -n "$TRIGGER_TAG" ]; then
@@ -188,6 +191,9 @@ jobs:
           fi
           if [ -n "$LIVE_RELEASE_DIGEST" ]; then
             args+=(--live-release-digest "$LIVE_RELEASE_DIGEST")
+          fi
+          if [ -n "$LIVE_DEPLOY_RUN" ]; then
+            args+=(--live-deploy-run "$LIVE_DEPLOY_RUN")
           fi
           LAST_DEPLOYED_MARKER="${RUNNER_TEMP}/pages-last-deployed-digest.json"
           if [ -f "$LAST_DEPLOYED_MARKER" ]; then
@@ -260,13 +266,18 @@ jobs:
         if: needs.build.outputs.release_content_digest != ''
         env:
           RELEASE_CONTENT_DIGEST: ${{ needs.build.outputs.release_content_digest }}
+          DEPLOY_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_CONTENT_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
             echo "ERROR: Invalid release_content_digest format." >&2
             exit 1
           fi
-          printf '{"releaseContentDigest":"%s"}\n' "$RELEASE_CONTENT_DIGEST" > "${RUNNER_TEMP}/pages-last-deployed-digest.json"
+          if [[ ! "$DEPLOY_RUN" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]; then
+            echo "ERROR: Invalid deploy_run format." >&2
+            exit 1
+          fi
+          printf '{"releaseContentDigest":"%s","deployRun":"%s"}\n' "$RELEASE_CONTENT_DIGEST" "$DEPLOY_RUN" > "${RUNNER_TEMP}/pages-last-deployed-digest.json"
 
       - name: Record last deployed release digest
         if: needs.build.outputs.release_content_digest != ''

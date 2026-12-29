@@ -20,9 +20,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from render_site import (
     RenderError,
+    extract_deploy_run,
     extract_release_content_digest,
     load_app_config,
     normalize_sha256_hex,
+    parse_deploy_run,
     parse_semver_tag,
     validate_https_url,
 )
@@ -256,17 +258,17 @@ def fetch_live_release_json(
         ) from exc
 
 
-def fetch_live_release_digest(
+def fetch_live_site_metadata(
     site_url: str,
     *,
     timeout_seconds: int = 30,
     opener_factory: Callable[..., Any] = build_opener,
-) -> str | None:
-    """Fetch currently live <site_url>/ and extract jsbreathing-release-digest meta if present.
+) -> tuple[str | None, str | None]:
+    """Fetch currently live <site_url>/ and extract release-digest and deploy-run meta tags.
 
-    Returns a validated 64-char lowercase hex digest or None when the live page is not yet
-    published (404), predates the digest meta tag, or cannot be fetched cleanly (falling back
-    to live release.json comparison). Blocked redirects and oversized responses fail closed.
+    Returns (release_digest, deploy_run) where each value is validated or None when the live
+    page is not yet published (404), predates the meta tags, or cannot be fetched cleanly.
+    Blocked redirects and oversized responses fail closed.
     """
     base = site_url.rstrip("/")
     target_url = f"{base}/"
@@ -291,30 +293,51 @@ def fetch_live_release_digest(
             if len(raw) > MAX_HTML_BYTES:
                 raise RenderError("Live index.html exceeded size limit.")
             html_text = raw.decode("utf-8")
-            digest = extract_release_content_digest(html_text)
-            if digest is None:
-                return None
-            return normalize_sha256_hex(digest, "live index.html release")
+            raw_digest = extract_release_content_digest(html_text)
+            digest = (
+                normalize_sha256_hex(raw_digest, "live index.html release")
+                if raw_digest is not None
+                else None
+            )
+            raw_deploy_run = extract_deploy_run(html_text)
+            if raw_deploy_run is not None:
+                parse_deploy_run(raw_deploy_run, "live index.html deploy run")
+            return digest, raw_deploy_run
     except RenderError:
         raise
     except HTTPError as exc:
         code = exc.code
         exc.close()
         if code == 404:
-            return None
+            return None, None
         print(
             f"WARNING: Fetching live index.html returned HTTP {code}; "
             "falling back to live release.json comparison.",
             file=sys.stderr,
         )
-        return None
+        return None, None
     except (URLError, TimeoutError, UnicodeDecodeError) as exc:
         print(
             f"WARNING: Fetching live index.html failed ({exc}); "
             "falling back to live release.json comparison.",
             file=sys.stderr,
         )
-        return None
+        return None, None
+
+
+def fetch_live_release_digest(
+    site_url: str,
+    *,
+    timeout_seconds: int = 30,
+    opener_factory: Callable[..., Any] = build_opener,
+) -> str | None:
+    """Backward-compatible helper returning only the live jsbreathing-release-digest meta."""
+    digest, _ = fetch_live_site_metadata(
+        site_url,
+        timeout_seconds=timeout_seconds,
+        opener_factory=opener_factory,
+    )
+    return digest
 
 
 def _write_github_output(github_output: Path | None, summary: dict[str, Any]) -> None:
@@ -331,6 +354,7 @@ def _write_github_output(github_output: Path | None, summary: dict[str, Any]) ->
         handle.write(f"assets_dir={summary['assets_dir']}\n")
         handle.write(f"current_release_json={summary['current_release_json']}\n")
         handle.write(f"live_release_digest={summary['live_release_digest']}\n")
+        handle.write(f"live_deploy_run={summary['live_deploy_run']}\n")
 
 
 def stage_release_inputs(
@@ -345,7 +369,8 @@ def stage_release_inputs(
     fetch_releases_fn: Callable[..., list[dict[str, Any]]] = fetch_github_releases,
     download_asset_fn: Callable[..., int] = download_verified_asset,
     fetch_live_fn: Callable[..., bool] = fetch_live_release_json,
-    fetch_live_digest_fn: Callable[..., str | None] = fetch_live_release_digest,
+    fetch_live_digest_fn: Callable[..., str | None] | None = None,
+    fetch_live_metadata_fn: Callable[..., tuple[str | None, str | None]] = fetch_live_site_metadata,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Fetch releases JSON, download required assets, and fetch live release baseline."""
@@ -375,6 +400,7 @@ def stage_release_inputs(
             "assets_dir": "",
             "current_release_json": "",
             "live_release_digest": "",
+            "live_deploy_run": "",
         }
         _write_github_output(github_output, summary)
         return summary
@@ -511,10 +537,18 @@ def stage_release_inputs(
     current_release_path.unlink(missing_ok=True)
     has_live_release = fetch_live_fn(config.site_url, current_release_path)
     live_release_digest = ""
+    live_deploy_run = ""
     if has_live_release and trigger_event == "workflow_run":
-        digest = fetch_live_digest_fn(config.site_url)
+        if fetch_live_digest_fn is not None:
+            digest = fetch_live_digest_fn(config.site_url)
+            deploy_run = None
+        else:
+            digest, deploy_run = fetch_live_metadata_fn(config.site_url)
         if digest is not None:
             live_release_digest = normalize_sha256_hex(digest, "live release")
+        if deploy_run is not None:
+            parse_deploy_run(deploy_run, "live deploy run")
+            live_deploy_run = deploy_run.strip()
 
     summary = {
         "release_eligible": True,
@@ -528,6 +562,7 @@ def stage_release_inputs(
         "assets_dir": str(assets_dir),
         "current_release_json": str(current_release_path) if has_live_release else "",
         "live_release_digest": live_release_digest,
+        "live_deploy_run": live_deploy_run,
     }
     _write_github_output(github_output, summary)
     return summary

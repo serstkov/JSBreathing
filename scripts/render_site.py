@@ -38,6 +38,11 @@ RELEASE_DIGEST_META_NAME = "jsbreathing-release-digest"
 RELEASE_DIGEST_META_RE = re.compile(
     r'<meta\s+name="jsbreathing-release-digest"\s+content="([0-9a-f]{64})"\s*/?>'
 )
+DEPLOY_RUN_META_NAME = "jsbreathing-deploy-run"
+DEPLOY_RUN_RE = re.compile(r"^([1-9][0-9]*)-([1-9][0-9]*)$")
+DEPLOY_RUN_META_RE = re.compile(
+    r'<meta\s+name="jsbreathing-deploy-run"\s+content="([1-9][0-9]*-[1-9][0-9]*)"\s*/?>'
+)
 
 PINNED_BUILD_TOOLS_VERSION = "36.0.0"
 
@@ -1214,6 +1219,16 @@ def compute_release_content_digest(releases: Sequence[ValidatedRelease]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def parse_deploy_run(raw: str, context: str = "deploy run") -> tuple[int, int]:
+    """Parse a strictly formatted '<run_id>-<run_attempt>' deployment identifier."""
+    match = DEPLOY_RUN_RE.match(raw.strip())
+    if not match:
+        raise RenderError(
+            f"Invalid {context} '{raw}'; expected '<run_id>-<run_attempt>' with positive integers."
+        )
+    return int(match.group(1)), int(match.group(2))
+
+
 def extract_release_content_digest(html_text: str) -> str | None:
     """Extract the jsbreathing-release-digest meta value from rendered HTML, if present."""
     match = RELEASE_DIGEST_META_RE.search(html_text)
@@ -1222,10 +1237,18 @@ def extract_release_content_digest(html_text: str) -> str | None:
     return match.group(1)
 
 
-def load_last_deployed_digest(path: Path) -> str | None:
-    """Load and strictly validate a cached post-deploy release-content digest marker.
+def extract_deploy_run(html_text: str) -> str | None:
+    """Extract the jsbreathing-deploy-run meta value from rendered HTML, if present."""
+    match = DEPLOY_RUN_META_RE.search(html_text)
+    if not match:
+        return None
+    return match.group(1)
 
-    Returns a normalized 64-char lowercase hex digest or None if missing or malformed
+
+def load_last_deployed_state(path: Path) -> tuple[str, str] | None:
+    """Load and strictly validate an advisory cached post-deploy marker.
+
+    Returns (release_content_digest, deploy_run) or None if missing or malformed
     (never executing or trusting invalid cache content; caller falls back to live site checks).
     """
     if not path.is_file():
@@ -1240,7 +1263,12 @@ def load_last_deployed_digest(path: Path) -> str | None:
         raw_digest = parsed.get("releaseContentDigest")
         if not isinstance(raw_digest, str) or not raw_digest.strip():
             raise RenderError("Cached last-deployed marker is missing releaseContentDigest.")
-        return normalize_sha256_hex(raw_digest, "cached last-deployed release")
+        raw_run = parsed.get("deployRun")
+        if not isinstance(raw_run, str) or not raw_run.strip():
+            raise RenderError("Cached last-deployed marker is missing deployRun.")
+        digest = normalize_sha256_hex(raw_digest, "cached last-deployed release")
+        parse_deploy_run(raw_run, "cached deployRun")
+        return digest, raw_run.strip()
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RenderError) as exc:
         print(
             f"WARNING: Ignoring invalid cached last-deployed state '{path}' ({exc}); "
@@ -1258,15 +1286,21 @@ def evaluate_deploy_decision(
     live_release_payload: dict[str, Any] | None,
     live_release_digest: str | None,
     trigger_tag: str | None = None,
+    live_deploy_run: str | None = None,
     last_deployed_digest: str | None = None,
+    last_deployed_run: str | None = None,
 ) -> tuple[bool, str]:
     """Determine whether a verified site render should be deployed to GitHub Pages.
 
     Manual (`always`) runs always deploy so operators can recover outages or publish
     website template/copy changes even when release metadata is unchanged.
     Automatic (`auto`) runs only deploy when at least one verified stable release
-    exists and its rendered public release content differs from the last confirmed
-    main-branch deployment (or, on cache miss, the currently live site).
+    exists and its rendered public release content differs from confirmed live state.
+    Cached post-deploy state is strictly advisory: it is only consulted when its
+    deployment run (`deployRun`) is provably newer than the live site's deployment run
+    (indicating a stale CDN response) or when live CDN still returns 404 right after
+    an initial deployment. When confirmed live state is at the same or newer run (for
+    example after a failed cache save), confirmed live content always wins.
     """
     if deploy_mode == "always":
         return True, "manual-dispatch"
@@ -1276,12 +1310,27 @@ def evaluate_deploy_decision(
     if latest_payload is None:
         return False, "no-stable-release"
 
+    parsed_live_run = (
+        parse_deploy_run(live_deploy_run, "live deploy run") if live_deploy_run else None
+    )
     normalized_cached_digest = (
         normalize_sha256_hex(last_deployed_digest, "cached last-deployed release")
         if last_deployed_digest
         else None
     )
-    if normalized_cached_digest is not None:
+    parsed_cached_run = (
+        parse_deploy_run(last_deployed_run, "cached deploy run") if last_deployed_run else None
+    )
+
+    cache_strictly_newer_than_live = (
+        normalized_cached_digest is not None
+        and parsed_cached_run is not None
+        and (
+            (parsed_live_run is not None and parsed_cached_run > parsed_live_run)
+            or (live_release_payload is None and parsed_live_run is None)
+        )
+    )
+    if cache_strictly_newer_than_live:
         if candidate_digest is not None and candidate_digest == normalized_cached_digest:
             return False, "unchanged-cached-release-digest"
         return True, "cached-release-digest-changed"
@@ -1573,10 +1622,15 @@ def render_site(
     current_release_json_path: Path | None = None,
     build_tools_dir: Path | None = None,
     build_tools_version: str | None = None,
+    deploy_run: str | None = None,
     apk_inspector: ApkInspector = inspect_apk_with_build_tools,
 ) -> dict[str, Any] | None:
     """Render the static website into output_dir and return release.json payload (or None)."""
     config = load_app_config(config_path)
+    normalized_deploy_run: str | None = None
+    if deploy_run:
+        parse_deploy_run(deploy_run, "deploy run")
+        normalized_deploy_run = deploy_run.strip()
 
     if not template_path.is_file():
         raise RenderError(f"Template file not found: {template_path}")
@@ -1606,12 +1660,17 @@ def render_site(
     latest = releases[0] if releases else None
     validate_against_baseline(latest, baseline)
 
-    release_content_meta_html = ""
+    meta_lines: list[str] = []
     if releases:
         release_digest = compute_release_content_digest(releases)
-        release_content_meta_html = (
-            f'<meta name="{RELEASE_DIGEST_META_NAME}" content="{release_digest}">\n'
+        meta_lines.append(
+            f'<meta name="{RELEASE_DIGEST_META_NAME}" content="{release_digest}">'
         )
+        if normalized_deploy_run is not None:
+            meta_lines.append(
+                f'<meta name="{DEPLOY_RUN_META_NAME}" content="{normalized_deploy_run}">'
+            )
+    release_content_meta_html = "".join(f"{line}\n" for line in meta_lines)
 
     hero_headline_html = "<br>".join(
         html.escape(line, quote=True) for line in config.hero_headline_lines
@@ -1769,10 +1828,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional SHA-256 release-content digest read from currently live index.html",
     )
     parser.add_argument(
+        "--live-deploy-run",
+        type=str,
+        default="",
+        help="Optional '<run_id>-<run_attempt>' deployment identifier read from currently live index.html",
+    )
+    parser.add_argument(
+        "--deploy-run",
+        type=str,
+        default="",
+        help="Optional '<run_id>-<run_attempt>' identifier for the current GitHub Actions deployment run",
+    )
+    parser.add_argument(
         "--last-deployed-state",
         type=Path,
         default=None,
-        help="Optional path to cached JSON marker recording the last deployed releaseContentDigest",
+        help="Optional path to advisory cached JSON marker recording releaseContentDigest and deployRun",
     )
     parser.add_argument(
         "--trigger-tag",
@@ -1799,6 +1870,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if raw_live_digest is not None
             else None
         )
+        live_deploy_run = args.live_deploy_run.strip() or None
+        if live_deploy_run is not None:
+            parse_deploy_run(live_deploy_run, "live deploy run")
+        deploy_run = args.deploy_run.strip() or None
+        if deploy_run is not None:
+            parse_deploy_run(deploy_run, "deploy run")
         trigger_tag = args.trigger_tag.strip() or None
         if trigger_tag is not None:
             parse_semver_tag(trigger_tag)
@@ -1814,6 +1891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             current_release_json_path=args.current_release_json,
             build_tools_dir=args.build_tools_dir,
             build_tools_version=args.build_tools_version,
+            deploy_run=deploy_run,
         )
         rendered_html = (args.output_dir / "index.html").read_text(encoding="utf-8")
         candidate_digest = extract_release_content_digest(rendered_html)
@@ -1824,11 +1902,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if isinstance(parsed_live, dict):
                 live_release_payload = parsed_live
 
-        last_deployed_digest = (
-            load_last_deployed_digest(args.last_deployed_state)
+        cached_state = (
+            load_last_deployed_state(args.last_deployed_state)
             if args.last_deployed_state is not None
             else None
         )
+        last_deployed_digest = cached_state[0] if cached_state is not None else None
+        last_deployed_run = cached_state[1] if cached_state is not None else None
 
         should_deploy, deploy_reason = evaluate_deploy_decision(
             deploy_mode=args.deploy_mode,
@@ -1837,7 +1917,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             live_release_payload=live_release_payload,
             live_release_digest=live_digest,
             trigger_tag=trigger_tag,
+            live_deploy_run=live_deploy_run,
             last_deployed_digest=last_deployed_digest,
+            last_deployed_run=last_deployed_run,
         )
     except RenderError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
